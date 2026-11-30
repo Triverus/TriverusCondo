@@ -604,27 +604,338 @@ html.light .card-stage-perdido:hover {
 }
 
 /* =========================================================
-   CONDO MARKDOWN & DRIVER.JS SPOTLIGHT CUSTOMIZATION
+   TRIVERUS AGENT MARKDOWN (ISOLATED TO CHAT MESSAGE BUBBLES)
    ========================================================= */
-.condo-markdown p {
-  margin-bottom: 0.625rem;
-  line-height: 1.6;
+.triverus-agent-markdown {
+  font-size: 0.8125rem;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  word-break: normal;
 }
 
-.condo-markdown p:last-child {
-  margin-bottom: 0;
+.triverus-agent-markdown > :first-child {
+  margin-top: 0 !important;
 }
 
-.condo-markdown ul,
-.condo-markdown ol {
-  margin-top: 0.375rem;
-  margin-bottom: 0.625rem;
+.triverus-agent-markdown > :last-child {
+  margin-bottom: 0 !important;
+}
+
+.triverus-agent-markdown p {
+  margin-top: 0;
+  margin-bottom: 0.55rem;
+  line-height: 1.55;
+}
+
+.triverus-agent-markdown h1,
+.triverus-agent-markdown h2,
+.triverus-agent-markdown h3,
+.triverus-agent-markdown h4 {
+  font-weight: 600;
+  line-height: 1.35;
+  margin-top: 0.875rem;
+  margin-bottom: 0.375rem;
+}
+
+.triverus-agent-markdown h1 {
+  font-size: 1rem;
+}
+
+.triverus-agent-markdown h2 {
+  font-size: 0.9375rem;
+}
+
+.triverus-agent-markdown h3 {
+  font-size: 0.875rem;
+}
+
+.triverus-agent-markdown h4 {
+  font-size: 0.8125rem;
+}
+
+.triverus-agent-markdown ul,
+.triverus-agent-markdown ol {
+  margin-top: 0.45rem;
+  margin-bottom: 0.6rem;
   padding-left: 1.25rem;
 }
 
-.condo-markdown li {
+.triverus-agent-markdown ul {
+  list-style-type: disc;
+  list-style-position: outside;
+}
+
+.triverus-agent-markdown ol {
+  list-style-type: decimal;
+  list-style-position: outside;
+}
+
+.triverus-agent-markdown li {
+  margin-top: 0.275rem;
+  margin-bottom: 0.275rem;
+  padding-left: 0.125rem;
+  line-height: 1.55;
+}
+
+.triverus-agent-markdown li:first-child {
+  margin-top: 0;
+}
+
+.triverus-agent-markdown li:last-child {
+  margin-bottom: 0;
+}
+
+/* Evita que listas soltas (com <p> dentro de <li>) criem saltos verticais excessivos */
+.triverus-agent-markdown li > p {
+  margin-top: 0;
   margin-bottom: 0.25rem;
+}
+
+.triverus-agent-markdown li > p:last-child {
+  margin-bottom: 0;
+}
+
+.triverus-agent-markdown li > ul,
+.triverus-agent-markdown li > ol {
+  margin-top: 0.25rem;
+  margin-bottom: 0.25rem;
+}
+
+.triverus-agent-markdown strong {
+  font-weight: 600;
+}
+
+.triverus-agent-markdown blockquote {
+  margin: 0.625rem 0;
+  padding: 0.25rem 0 0.25rem 0.75rem;
+  border-left: 2px solid #FF6600;
+  font-style: italic;
+}
+
+.triverus-agent-markdown blockquote > p:last-child {
+  margin-bottom: 0;
+}
+
+.triverus-agent-markdown hr {
+  margin: 0.75rem 0;
+  border: 0;
+  border-top-width: 1px;
+  border-top-style: solid;
+}
+
+.triverus-agent-markdown .triverus-md-pre {
+  margin: 0.625rem 0;
+  padding: 0.625rem 0.75rem;
+  border-radius: 0.625rem;
+  border-width: 1px;
+  border-style: solid;
+  overflow-x: auto;
+  max-width: 100%;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+  font-size: 0.75rem;
   line-height: 1.5;
+  white-space: pre;
+}
+
+/* Garante que blocos com ou sem language-* dentro de <pre> nao herdem estilo de pill inline */
+.triverus-agent-markdown .triverus-md-pre code {
+  background: transparent !important;
+  border: 0 !important;
+  padding: 0 !important;
+  border-radius: 0 !important;
+  color: inherit !important;
+  font-size: inherit !important;
+  font-family: inherit !important;
+}
+
+.triverus-agent-markdown .triverus-md-inline-code {
+  padding: 0.1rem 0.35rem;
+  border-radius: 0.375rem;
+  border-width: 1px;
+  border-style: solid;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+  font-size: 0.75rem;
+  word-break: break-word;
+}
+
+.triverus-agent-markdown .triverus-md-table-wrap {
+  margin: 0.625rem 0;
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  border-radius: 0.625rem;
+  border-width: 1px;
+  border-style: solid;
+  -webkit-overflow-scrolling: touch;
+}
+
+.triverus-agent-markdown table {
+  width: 100%;
+  min-width: max-content;
+  border-collapse: collapse;
+  font-size: 0.75rem;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+}
+
+.triverus-agent-markdown th,
+.triverus-agent-markdown td {
+  padding: 0.4rem 0.625rem;
+  text-align: left;
+  vertical-align: top;
+}
+
+.triverus-agent-markdown th {
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+/* Dark Theme Palette */
+.triverus-agent-markdown.triverus-md-dark {
+  color: #e4e4e7;
+}
+
+.triverus-agent-markdown.triverus-md-dark h1,
+.triverus-agent-markdown.triverus-md-dark h2,
+.triverus-agent-markdown.triverus-md-dark strong {
+  color: #ffffff;
+}
+
+.triverus-agent-markdown.triverus-md-dark h3 {
+  color: #FF7A26;
+}
+
+.triverus-agent-markdown.triverus-md-dark h4 {
+  color: #f4f4f5;
+}
+
+.triverus-agent-markdown.triverus-md-dark em {
+  color: #d4d4d8;
+}
+
+.triverus-agent-markdown.triverus-md-dark li::marker {
+  color: #a1a1aa;
+}
+
+.triverus-agent-markdown.triverus-md-dark a {
+  color: #FF7A26;
+}
+
+.triverus-agent-markdown.triverus-md-dark blockquote {
+  color: #a1a1aa;
+  background-color: rgba(255, 255, 255, 0.03);
+}
+
+.triverus-agent-markdown.triverus-md-dark hr {
+  border-top-color: #3f3f46;
+}
+
+.triverus-agent-markdown.triverus-md-dark .triverus-md-inline-code {
+  background-color: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.14);
+  color: #fbbf24;
+}
+
+.triverus-agent-markdown.triverus-md-dark .triverus-md-pre {
+  background-color: #141418;
+  border-color: #3f3f46;
+  color: #e4e4e7;
+}
+
+.triverus-agent-markdown.triverus-md-dark .triverus-md-table-wrap {
+  border-color: #3f3f46;
+  background-color: #1b1b20;
+}
+
+.triverus-agent-markdown.triverus-md-dark thead {
+  background-color: #27272d;
+}
+
+.triverus-agent-markdown.triverus-md-dark th {
+  color: #ffffff;
+  border-bottom: 1px solid #3f3f46;
+}
+
+.triverus-agent-markdown.triverus-md-dark tbody tr {
+  border-top: 1px solid rgba(63, 63, 70, 0.7);
+}
+
+.triverus-agent-markdown.triverus-md-dark tbody tr:nth-child(even) {
+  background-color: rgba(255, 255, 255, 0.025);
+}
+
+/* Light Theme Palette */
+.triverus-agent-markdown.triverus-md-light {
+  color: #1e293b;
+}
+
+.triverus-agent-markdown.triverus-md-light h1,
+.triverus-agent-markdown.triverus-md-light h2,
+.triverus-agent-markdown.triverus-md-light strong {
+  color: #0f172a;
+}
+
+.triverus-agent-markdown.triverus-md-light h3 {
+  color: #ea580c;
+}
+
+.triverus-agent-markdown.triverus-md-light h4 {
+  color: #1e293b;
+}
+
+.triverus-agent-markdown.triverus-md-light em {
+  color: #334155;
+}
+
+.triverus-agent-markdown.triverus-md-light li::marker {
+  color: #64748b;
+}
+
+.triverus-agent-markdown.triverus-md-light a {
+  color: #ea580c;
+}
+
+.triverus-agent-markdown.triverus-md-light blockquote {
+  color: #475569;
+  background-color: rgba(255, 102, 0, 0.05);
+}
+
+.triverus-agent-markdown.triverus-md-light hr {
+  border-top-color: #cbd5e1;
+}
+
+.triverus-agent-markdown.triverus-md-light .triverus-md-inline-code {
+  background-color: #e2e8f0;
+  border-color: #cbd5e1;
+  color: #9a3412;
+}
+
+.triverus-agent-markdown.triverus-md-light .triverus-md-pre {
+  background-color: #ffffff;
+  border-color: #cbd5e1;
+  color: #0f172a;
+}
+
+.triverus-agent-markdown.triverus-md-light .triverus-md-table-wrap {
+  border-color: #cbd5e1;
+  background-color: #ffffff;
+}
+
+.triverus-agent-markdown.triverus-md-light thead {
+  background-color: #e2e8f0;
+}
+
+.triverus-agent-markdown.triverus-md-light th {
+  color: #0f172a;
+  border-bottom: 1px solid #cbd5e1;
+}
+
+.triverus-agent-markdown.triverus-md-light tbody tr {
+  border-top: 1px solid #e2e8f0;
+}
+
+.triverus-agent-markdown.triverus-md-light tbody tr:nth-child(even) {
+  background-color: #f8fafc;
 }
 
 /* Driver.js Popover Customization */

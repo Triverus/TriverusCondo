@@ -488,7 +488,7 @@ export function CondoDrawer({
                     className={`flex flex-col ${isUser ? 'items-end' : 'items-start'} animate-in fade-in duration-150`}
                   >
                     <div
-                      className={`max-w-[85%] rounded-2xl px-4 py-3 text-xs leading-relaxed shadow-sm break-words whitespace-pre-wrap ${
+                      className={`max-w-[85%] min-w-0 rounded-2xl px-3.5 py-2.5 text-[13px] leading-[1.55] shadow-sm ${
                         isUser
                           ? 'bg-gradient-to-r from-[#FF6600] to-orange-500 text-white rounded-br-xs'
                           : isLight
@@ -496,7 +496,14 @@ export function CondoDrawer({
                           : 'bg-slate-900 text-slate-100 rounded-bl-xs border border-slate-800'
                       }`}
                     >
-                      <CondoMarkdown content={msg.content} />
+                      {isUser ? (
+                        <p className="whitespace-pre-wrap break-words leading-[1.55]">{msg.content}</p>
+                      ) : (
+                        <CondoMarkdown
+                          content={msg.content}
+                          theme={isLight ? 'light' : 'dark'}
+                        />
+                      )}
                     </div>
 
                     {!isUser && msg.results && msg.results.length > 0 && (

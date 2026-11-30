@@ -28,6 +28,7 @@ export function InfoTooltip({
   as = 'button',
 }: InfoTooltipProps) {
   const [isOpen, setIsOpen] = useState(false);
+  const [pinnedByClick, setPinnedByClick] = useState(false);
   const [coords, setCoords] = useState<{ top: number; left: number; position: 'top' | 'bottom' }>({
     top: 0,
     left: 0,
@@ -49,7 +50,7 @@ export function InfoTooltip({
     const viewportHeight = window.innerHeight;
 
     const cardWidth = 280; // Standard width
-    const cardHeight = 120; // Estimated height
+    const cardHeight = 128; // Estimated height
 
     let position: 'top' | 'bottom' = 'top';
     let top = triggerRect.top - cardHeight - 10;
@@ -58,14 +59,16 @@ export function InfoTooltip({
       top = triggerRect.bottom + 10;
       position = 'bottom';
     }
+    if (position === 'bottom' && top + cardHeight > viewportHeight - 12) {
+      top = Math.max(12, triggerRect.top - cardHeight - 10);
+      position = 'top';
+    }
 
     let left = triggerRect.left + triggerRect.width / 2 - cardWidth / 2;
 
-    // Prevent overflowing right boundary
     if (left + cardWidth > viewportWidth - 16) {
       left = viewportWidth - cardWidth - 16;
     }
-    // Prevent overflowing left boundary
     if (left < 16) {
       left = 16;
     }
@@ -73,21 +76,31 @@ export function InfoTooltip({
     setCoords({ top, left, position });
   };
 
-  const handleOpen = () => {
+  const handleHoverOrFocusOpen = () => {
     updatePosition();
     setIsOpen(true);
   };
 
-  const handleClose = () => {
+  const handleHoverOrFocusClose = () => {
+    if (!pinnedByClick) {
+      setIsOpen(false);
+    }
+  };
+
+  const handleCloseAll = () => {
+    setPinnedByClick(false);
     setIsOpen(false);
   };
 
-  const toggleOpen = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    if (isOpen) {
-      handleClose();
+  const togglePin = (e?: React.MouseEvent | React.KeyboardEvent) => {
+    if (e) e.stopPropagation();
+    updatePosition();
+    if (pinnedByClick) {
+      setPinnedByClick(false);
+      setIsOpen(false);
     } else {
-      handleOpen();
+      setPinnedByClick(true);
+      setIsOpen(true);
     }
   };
 
@@ -96,7 +109,7 @@ export function InfoTooltip({
     if (!isOpen) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') handleClose();
+      if (e.key === 'Escape') handleCloseAll();
     };
 
     const handleClickOutside = (e: MouseEvent) => {
@@ -106,7 +119,7 @@ export function InfoTooltip({
         popoverRef.current &&
         !popoverRef.current.contains(e.target as Node)
       ) {
-        handleClose();
+        handleCloseAll();
       }
     };
 
@@ -131,6 +144,10 @@ export function InfoTooltip({
     return <HelpCircle className="w-3.5 h-3.5" />;
   };
 
+  const triggerToneClass = isLight
+    ? 'text-slate-500 hover:text-[#111827] focus:text-[#111827] hover:bg-slate-200/70'
+    : 'text-slate-400 hover:text-white focus:text-white hover:bg-white/10';
+
   return (
     <span className={`inline-flex items-center align-middle ${className}`}>
       {as === 'span' ? (
@@ -138,26 +155,21 @@ export function InfoTooltip({
           ref={triggerRef}
           role="button"
           tabIndex={0}
-          onClick={toggleOpen}
+          onClick={togglePin}
           onKeyDown={(e) => {
             if (e.key === 'Enter' || e.key === ' ') {
               e.preventDefault();
-              e.stopPropagation();
-              if (isOpen) handleClose();
-              else handleOpen();
+              togglePin(e);
             }
           }}
-          onMouseEnter={handleOpen}
-          onMouseLeave={handleClose}
-          onFocus={handleOpen}
-          onBlur={handleClose}
+          onMouseEnter={handleHoverOrFocusOpen}
+          onMouseLeave={handleHoverOrFocusClose}
+          onFocus={handleHoverOrFocusOpen}
+          onBlur={handleHoverOrFocusClose}
           aria-describedby={isOpen ? tooltipId : undefined}
+          aria-expanded={isOpen}
           aria-label={title || content}
-          className={`p-0.5 rounded-full transition-all duration-150 cursor-pointer inline-flex items-center justify-center focus-visible:outline-2 focus-visible:outline-[#FF6A00] select-none ${
-            isLight
-              ? 'text-slate-400 hover:text-[#111827] focus:text-[#111827] hover:bg-slate-200/60'
-              : 'text-slate-400 hover:text-white focus:text-white hover:bg-white/10'
-          } ${triggerClassName}`}
+          className={`p-0.5 rounded-full transition-all duration-150 cursor-pointer inline-flex items-center justify-center focus-visible:outline-2 focus-visible:outline-[#FF6A00] select-none ${triggerToneClass} ${triggerClassName}`}
         >
           {renderIcon()}
         </span>
@@ -165,18 +177,15 @@ export function InfoTooltip({
         <button
           ref={triggerRef as React.RefObject<HTMLButtonElement>}
           type="button"
-          onClick={toggleOpen}
-          onMouseEnter={handleOpen}
-          onMouseLeave={handleClose}
-          onFocus={handleOpen}
-          onBlur={handleClose}
+          onClick={togglePin}
+          onMouseEnter={handleHoverOrFocusOpen}
+          onMouseLeave={handleHoverOrFocusClose}
+          onFocus={handleHoverOrFocusOpen}
+          onBlur={handleHoverOrFocusClose}
           aria-describedby={isOpen ? tooltipId : undefined}
+          aria-expanded={isOpen}
           aria-label={title || content}
-          className={`p-0.5 rounded-full transition-all duration-150 cursor-pointer inline-flex items-center justify-center focus-visible:outline-2 focus-visible:outline-[#FF6A00] ${
-            isLight
-              ? 'text-slate-400 hover:text-[#111827] focus:text-[#111827] hover:bg-slate-200/60'
-              : 'text-slate-400 hover:text-white focus:text-white hover:bg-white/10'
-          } ${triggerClassName}`}
+          className={`p-0.5 rounded-full transition-all duration-150 cursor-pointer inline-flex items-center justify-center focus-visible:outline-2 focus-visible:outline-[#FF6A00] ${triggerToneClass} ${triggerClassName}`}
         >
           {renderIcon()}
         </button>
@@ -194,10 +203,10 @@ export function InfoTooltip({
             width: '280px',
             zIndex: 9999,
           }}
-          className={`p-3.5 rounded-2xl border shadow-2xl transition-all duration-150 animate-in fade-in zoom-in-95 pointer-events-auto select-none ${
+          className={`${isLight ? '' : 'dark'} p-3.5 rounded-2xl border shadow-2xl transition-all duration-150 animate-in fade-in zoom-in-95 pointer-events-auto select-none ${
             isLight
               ? 'bg-white border-[#D6DCE5] text-[#111827] shadow-slate-300/50'
-              : 'bg-[#242428] border-[#3f3f46] text-white shadow-black/60'
+              : 'bg-[#1e1e24] border-[#3f3f46] text-white shadow-black/70'
           }`}
         >
           {/* Header Row */}
@@ -222,14 +231,14 @@ export function InfoTooltip({
           </div>
 
           {/* Primary Prose */}
-          <p className={`text-[11px] leading-relaxed font-normal ${isLight ? 'text-[#667085]' : 'text-slate-300'}`}>
+          <p className={`text-[11px] leading-relaxed font-normal ${isLight ? 'text-[#475467]' : 'text-slate-300'}`}>
             {content}
           </p>
 
           {/* Secondary Prose / Note */}
           {secondaryText && (
             <p className={`mt-2 pt-1.5 border-t text-[10px] leading-tight font-medium ${
-              isLight ? 'border-slate-100 text-[#94A3B8]' : 'border-[#303034] text-slate-400'
+              isLight ? 'border-slate-100 text-[#667085]' : 'border-[#303034] text-slate-400'
             }`}>
               💡 {secondaryText}
             </p>
@@ -240,7 +249,7 @@ export function InfoTooltip({
             className={`absolute w-2.5 h-2.5 rotate-45 border ${
               coords.position === 'top' ? 'bottom-[-6px] border-b border-r' : 'top-[-6px] border-t border-l'
             } ${
-              isLight ? 'bg-white border-[#D6DCE5]' : 'bg-[#242428] border-[#3f3f46]'
+              isLight ? 'bg-white border-[#D6DCE5]' : 'bg-[#1e1e24] border-[#3f3f46]'
             }`}
             style={{
               left: 'calc(50% - 5px)',

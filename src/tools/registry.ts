@@ -18,6 +18,8 @@ export interface ToolContext {
   agentName?: string;
   agentModelId?: string;
   agent?: any;
+  scopedCondoId?: string;
+  scopedCategory?: string;
   customDataProvider?: (name: string, args: any) => Promise<any>;
 }
 
@@ -124,7 +126,13 @@ class ToolRegistryClass {
    */
   public async executeTool(name: string, args: any, context: ToolContext): Promise<any> {
     const { userId, customDataProvider, agentCapabilities } = context || {};
-    const supabaseAdmin = context?.supabaseAdmin || getDefaultSupabaseAdmin();
+    const hasExplicitNullSupabase = Boolean(
+      context && Object.prototype.hasOwnProperty.call(context, 'supabaseAdmin') && context.supabaseAdmin === null
+    );
+    const supabaseAdmin = hasExplicitNullSupabase
+      ? null
+      : (context?.supabaseAdmin || getDefaultSupabaseAdmin());
+    const authLookupClient = supabaseAdmin || context?.scopedSupabase || null;
 
     // 1. Validação de autenticação obrigatória
     if (!userId || userId === 'anonymous') {
@@ -135,12 +143,30 @@ class ToolRegistryClass {
       };
     }
 
-    // 2. Provedor de dados customizado para testes isolados
+    const tool = this.getTool(name);
+    const hasAgentContext = Boolean(
+      agentCapabilities !== undefined ||
+      context?.agent !== undefined ||
+      context?.agentName !== undefined ||
+      context?.agentModelId !== undefined
+    );
+    const effectiveCapabilities = agentCapabilities ?? context?.agent?.capabilities;
+    const requiredCapabilityKey =
+      tool?.capabilityKey ||
+      (tool && (tool.module === 'crm' || tool.module === 'auditoria') ? tool.module : undefined);
+
+    // 2. Provedor de dados customizado para testes isolados (ainda respeita bloqueio de capacidade do agente)
     if (customDataProvider) {
+      if (hasAgentContext && requiredCapabilityKey && !Boolean(effectiveCapabilities?.[requiredCapabilityKey])) {
+        return {
+          ok: false,
+          error: 'capability_disabled',
+          message: `A capacidade "${requiredCapabilityKey}" está desabilitada para este agente.`,
+        };
+      }
       return await customDataProvider(name, args);
     }
 
-    const tool = this.getTool(name);
     if (!tool) {
       return {
         ok: false,
@@ -152,13 +178,30 @@ class ToolRegistryClass {
     // 3. Validação do usuário e autorização
     let enrichedContext: ToolContext = { ...context, supabaseAdmin };
 
-    if (supabaseAdmin && userId !== 'test_user') {
+    if (authLookupClient && userId !== 'test_user') {
       try {
-        const { data: profile, error: profErr } = await supabaseAdmin
+        let activeLookupClient = authLookupClient;
+        let { data: profile, error: profErr } = await activeLookupClient
           .from('profiles')
           .select('id, is_active, role, deleted_at')
           .eq('id', userId)
           .maybeSingle();
+
+        if (
+          profErr &&
+          context?.scopedSupabase &&
+          activeLookupClient !== context.scopedSupabase &&
+          (String(profErr.code || '') === '42501' || /permission denied|insufficient privilege/i.test(String(profErr.message || '')))
+        ) {
+          activeLookupClient = context.scopedSupabase;
+          const retryProf = await activeLookupClient
+            .from('profiles')
+            .select('id, is_active, role, deleted_at')
+            .eq('id', userId)
+            .maybeSingle();
+          profile = retryProf.data;
+          profErr = retryProf.error;
+        }
 
         if (profErr) {
           return {
@@ -176,10 +219,11 @@ class ToolRegistryClass {
           };
         }
 
-        const isAdmin = profile.role === 'admin';
+        const normalizedRole = String(profile.role || '').toLowerCase().trim();
+        const isAdmin = normalizedRole === 'admin' || normalizedRole === 'administrador';
         let userPerms = context.userPermissions;
         if (!userPerms) {
-          const { data: up } = await supabaseAdmin
+          const { data: up } = await activeLookupClient
             .from('user_permissions')
             .select('*')
             .eq('user_id', userId)
@@ -212,14 +256,14 @@ class ToolRegistryClass {
       }
     }
 
-    // 4. Validação de capacidade do agente
-    if (agentCapabilities && tool.capabilityKey) {
-      const isCapEnabled = Boolean(agentCapabilities[tool.capabilityKey]);
+    // 4. Validação fail-closed de capacidade do agente
+    if (requiredCapabilityKey && hasAgentContext) {
+      const isCapEnabled = Boolean(effectiveCapabilities?.[requiredCapabilityKey]);
       if (!isCapEnabled) {
         return {
           ok: false,
           error: 'capability_disabled',
-          message: `A capacidade "${tool.capabilityKey}" está desabilitada para este agente.`,
+          message: `A capacidade "${requiredCapabilityKey}" está desabilitada para este agente.`,
         };
       }
     }
@@ -258,10 +302,30 @@ class ToolRegistryClass {
       };
     }
 
-    // 6. Executar a ferramenta
+    // 7. Executar a ferramenta com rastreamento não-PII
+    const startedAt = Date.now();
     try {
-      return await tool.execute(args, enrichedContext);
+      const result = await tool.execute(args, enrichedContext);
+      const isOk = result?.ok !== false;
+      console.log('[ToolRegistry Trace]', JSON.stringify({
+        tool: name,
+        module: tool.module,
+        ok: isOk,
+        ...(isOk ? {} : { error: result?.error || 'tool_error' }),
+        durationMs: Date.now() - startedAt,
+        hasScopedSupabase: Boolean(context?.scopedSupabase),
+        hasSupabaseAdmin: Boolean(supabaseAdmin),
+        ...(result?._diagnostics ? { diagnostics: result._diagnostics } : {}),
+      }));
+      return result;
     } catch (err: any) {
+      console.log('[ToolRegistry Trace]', JSON.stringify({
+        tool: name,
+        module: tool.module,
+        ok: false,
+        error: 'tool_execution_exception',
+        durationMs: Date.now() - startedAt,
+      }));
       return {
         ok: false,
         error: 'tool_execution_exception',

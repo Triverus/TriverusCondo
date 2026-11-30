@@ -319,7 +319,7 @@ export async function executeBatchGroupLoop({
       continue;
     }
 
-    // 2. Extração pelo Gemini com isolamento de falha do grupo
+    // 2. Extração por IA via OpenRouter com isolamento de falha do grupo
     let extractionResults = [];
     try {
       extractionResults = await extractBatch({
@@ -333,13 +333,13 @@ export async function executeBatchGroupLoop({
           instruction: m.instruction || '',
         })),
       });
-    } catch (geminiErr) {
-      console.error(`[AUDITORIA_BATCH_GEMINI_ERROR] Falha na chamada ao Gemini para ${driveFileId} ("${fileName}"):`, geminiErr);
+    } catch (aiErr) {
+      console.error(`[AUDITORIA_BATCH_AI_ERROR] Falha na chamada ao provedor de IA para ${driveFileId} ("${fileName}"):`, aiErr);
       for (const mem of groupItems) {
-        const errMsg = geminiErr?.message || 'Falha na chamada ao modelo de IA';
+        const errMsg = aiErr?.message || 'Falha na chamada ao modelo de IA';
         failedMemories.push({ id: mem.id, error: errMsg });
         try {
-          const failedMem = await handleGroupFailure(mem, geminiErr);
+          const failedMem = await handleGroupFailure(mem, aiErr);
           if (failedMem) updatedMemories.push(failedMem);
         } catch (recordErr) {
           console.error(`[AUDITORIA_BATCH_RECORD_ERROR] Falha ao registrar status de erro para ${mem.id}:`, recordErr);
@@ -362,7 +362,7 @@ export async function executeBatchGroupLoop({
     for (const mem of groupItems) {
       const resItem = resultMap.get(mem.id);
 
-      // Cenário: O Gemini não retornou resultado para esta memória específica
+      // Cenário: A IA não retornou resultado para esta memória específica
       if (!resItem) {
         const missingErr = new Error(`Resultado ausente retornado pela IA para a memória "${mem.label}".`);
         failedMemories.push({ id: mem.id, error: missingErr.message });

@@ -1,7 +1,12 @@
-import { describe, it } from 'node:test';
+import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert';
 import { runReadAuditoriaDocumento } from '../auditoriaTools.ts';
-import { checkModelCapabilityForAgent, resolveModelCapability } from '../modelCatalogService.ts';
+import {
+  checkModelCapabilityForAgent,
+  resolveModelCapability,
+  registerOpenRouterModelsForTesting,
+  clearOpenRouterModelsForTesting,
+} from '../modelCatalogService.ts';
 
 /**
  * Constrói um PDF binário controlado de 3 páginas (padrão PDF-1.4)
@@ -53,8 +58,52 @@ export function buildControlledPdf() {
   return Buffer.from(pdf, 'utf8');
 }
 
-describe('TRIVERUS — Teste de Integração Real e PDF Controlado Multiprovedor', () => {
+describe('TRIVERUS — Teste de Integração Documental PDF Controlado via OpenRouter ZDR', () => {
   const CONTROLLED_PDF = buildControlledPdf();
+
+  beforeEach(() => {
+    clearOpenRouterModelsForTesting();
+    registerOpenRouterModelsForTesting([
+      {
+        id: 'openai/gpt-4o',
+        displayName: 'OpenAI: GPT-4o',
+        supportsTools: true,
+        supportsStructuredOutput: true,
+        zdrCompatible: true,
+        eligibleForAccount: true,
+      },
+      {
+        id: 'google/gemini-2.5-flash',
+        displayName: 'Google: Gemini 2.5 Flash',
+        supportsTools: true,
+        supportsThinking: true,
+        supportsStructuredOutput: true,
+        contextWindow: 1000000,
+        maxOutputTokens: 65535,
+        zdrCompatible: true,
+        eligibleForAccount: true,
+      },
+      {
+        id: 'openai/o3-mini',
+        displayName: 'OpenAI: o3-mini',
+        supportsTools: false,
+        supportsThinking: true,
+        zdrCompatible: true,
+        eligibleForAccount: true,
+      },
+      {
+        id: 'vendor/no-zdr',
+        displayName: 'Vendor: Non-ZDR Model',
+        supportsTools: true,
+        zdrCompatible: false,
+        eligibleForAccount: true,
+      },
+    ]);
+  });
+
+  afterEach(() => {
+    clearOpenRouterModelsForTesting();
+  });
 
   it('1. Valida estrutura do PDF controlado (3 páginas, tabela na página 2 e quórum exclusivo na página 3)', () => {
     assert.ok(CONTROLLED_PDF.length > 500, 'PDF deve ter tamanho binário válido');
@@ -66,7 +115,6 @@ describe('TRIVERUS — Teste de Integração Real e PDF Controlado Multiprovedor
     assert.ok(pdfStr.includes('Artigo 47'), 'Artigo 47 presente na Página 3');
     assert.ok(pdfStr.includes('2/3 dos condominos'), 'Quórum presente');
 
-    // Validação de posicionamento factual
     const p1Idx = pdfStr.indexOf('PAGINA 1');
     const p2Idx = pdfStr.indexOf('PAGINA 2');
     const p3Idx = pdfStr.indexOf('PAGINA 3');
@@ -74,159 +122,177 @@ describe('TRIVERUS — Teste de Integração Real e PDF Controlado Multiprovedor
     assert.ok(p3Idx > p2Idx, 'Página 3 sucede Página 2');
   });
 
-  it('2. Verifica envio nativo de PDF para modelo OpenAI (gpt-4o) sem conversão prévia para texto', async () => {
-    const mockDb = {
-      from: (tbl) => ({
-        select: () => Promise.resolve({
-          data: [
-            {
-              id: 'doc_solaris_01',
-              condo_id: 'condo_solaris',
-              condo_name: 'Residencial Solaris',
-              drive_file_id: 'drive_pdf_solaris',
-              drive_file_name: 'Convencao_Solaris.pdf',
-              category: 'convencao',
-            },
-          ],
-          error: null,
-        }),
-      }),
-    };
-
-    const context = {
-      userId: 'usr_admin',
-      supabaseAdmin: mockDb,
-      activeProfile: { id: 'usr_admin', is_active: true },
-      agentModelId: 'gpt-4o',
-      agent: { modelId: 'gpt-4o', capabilities: { auditoria: true } },
-      _testPdfBuffer: CONTROLLED_PDF,
-    };
-
-    const hasOpenAIKey = Boolean((process.env.OPENAI_API_KEY || '').trim());
-
-    if (!hasOpenAIKey) {
-      // Estado real do ambiente: ausência de chave reportada formalmente sem inventar homologação
-      const res = await runReadAuditoriaDocumento(
-        { condoId: 'condo_solaris', driveFileId: 'drive_pdf_solaris', query: 'Qual o valor total da unidade Bloco B 201?' },
-        context
-      );
-
-      assert.strictEqual(res.ok, false);
-      assert.strictEqual(res.error, 'openai_api_key_missing');
-      assert.strictEqual(res.message?.includes('OpenAI'), true);
-      // Confirma que não houve comutação silenciosa para Gemini
-      assert.strictEqual(res.providerUsed, undefined);
-
-      console.log('  [Integração Real OpenAI]:');
-      console.log('  - Modelo Solicitado: gpt-4o');
-      console.log('  - Provedor: openai');
-      console.log('  - Endpoint: chat.completions.create (type: file)');
-      console.log('  - Status: Pendente de OPENAI_API_KEY no servidor (não homologado em produção)');
-      console.log('  - Comutação Silenciosa: Bloqueada (0 trocas de modelo)');
-    } else {
-      console.log('  [Integração Real OpenAI]: Chave detectada, executando requisição controlada.');
-      const res = await runReadAuditoriaDocumento(
-        { condoId: 'condo_solaris', driveFileId: 'drive_pdf_solaris', query: 'Qual o valor total da unidade Bloco B 201?' },
-        context
-      );
-      assert.strictEqual(res.condominio_name, 'Residencial Solaris');
-    }
+function createControlledMockDb(docs) {
+  const leads = [{ id: 'condo_solaris', name: 'Residencial Solaris', responsible_user_id: 'usr_admin' }];
+  const makeChain = (rowsPromise) => ({
+    eq: (col, val) => makeChain(rowsPromise.then((rows) => rows.filter((r) => r && r[col] === val))),
+    ilike: (col, val) =>
+      makeChain(
+        rowsPromise.then((rows) => {
+          const needle = String(val || '').replace(/%/g, '').toLowerCase();
+          return rows.filter((r) => r && String(r[col] || '').toLowerCase().includes(needle));
+        })
+      ),
+    order: () => makeChain(rowsPromise),
+    limit: (n) => makeChain(rowsPromise.then((rows) => rows.slice(0, n))),
+    maybeSingle: () => rowsPromise.then((rows) => ({ data: rows[0] || null, error: null })),
+    single: () => rowsPromise.then((rows) => ({ data: rows[0] || null, error: rows[0] ? null : { message: 'Not found' } })),
+    then: (resolve, reject) => rowsPromise.then((rows) => resolve({ data: rows, error: null })).catch(reject),
   });
+  return {
+    from: (table) => {
+      let rows = [];
+      if (table === 'auditoria_documentos') rows = docs;
+      else if (table === 'leads' || table === 'crm_leads') rows = leads;
+      return { select: () => makeChain(Promise.resolve([...rows])) };
+    },
+  };
+}
 
-  it('3. Verifica envio nativo de PDF para modelo Google Gemini (gemini-3.8-flash) com inlineData application/pdf', async () => {
-    const mockDb = {
-      from: (tbl) => ({
-        select: () => Promise.resolve({
-          data: [
-            {
-              id: 'doc_solaris_01',
-              condo_id: 'condo_solaris',
-              condo_name: 'Residencial Solaris',
-              drive_file_id: 'drive_pdf_solaris',
-              drive_file_name: 'Convencao_Solaris.pdf',
-              category: 'convencao',
-            },
-          ],
-          error: null,
-        }),
-      }),
-    };
+  it('2. Extração local + síntese OpenRouter ZDR com openai/gpt-4o (e erro explícito sem OPENROUTER_API_KEY)', async () => {
+    const mockDb = createControlledMockDb([
+      {
+        id: 'doc_solaris_01',
+        condo_id: 'condo_solaris',
+        condo_name: 'Residencial Solaris',
+        drive_file_id: 'drive_pdf_solaris',
+        drive_file_name: 'Convencao_Solaris.pdf',
+        category: 'convencao',
+      },
+    ]);
 
-    const context = {
-      userId: 'usr_admin',
-      supabaseAdmin: mockDb,
-      activeProfile: { id: 'usr_admin', is_active: true },
-      agentModelId: 'gemini-3.8-flash',
-      agent: { modelId: 'gemini-3.8-flash', capabilities: { auditoria: true } },
-      _testPdfBuffer: CONTROLLED_PDF,
-    };
+    const prevOrKey = process.env.OPENROUTER_API_KEY;
+    delete process.env.OPENROUTER_API_KEY;
 
-    const res = await runReadAuditoriaDocumento(
-      { condoId: 'condo_solaris', driveFileId: 'drive_pdf_solaris', query: 'Qual o quórum do artigo 47 para eleição de síndico?' },
-      context
+    try {
+      const resNoKey = await runReadAuditoriaDocumento(
+        { condoId: 'condo_solaris', driveFileId: 'drive_pdf_solaris', query: 'Qual o valor total da unidade Bloco B 201?' },
+        {
+          userId: 'usr_admin',
+          supabaseAdmin: mockDb,
+          activeProfile: { id: 'usr_admin', is_active: true },
+          agentModelId: 'openai/gpt-4o',
+          agent: { modelId: 'openai/gpt-4o', capabilities: { auditoria: true } },
+          _testPdfBuffer: CONTROLLED_PDF,
+        }
+      );
+
+      assert.strictEqual(resNoKey.ok, false);
+      assert.strictEqual(resNoKey.error, 'openrouter_not_configured');
+      assert.strictEqual(resNoKey.message?.includes('OPENROUTER_API_KEY'), true);
+    } finally {
+      if (prevOrKey !== undefined) process.env.OPENROUTER_API_KEY = prevOrKey;
+    }
+
+    const resSynth = await runReadAuditoriaDocumento(
+      { condoId: 'condo_solaris', driveFileId: 'drive_pdf_solaris', query: 'Qual o valor total da unidade Bloco B 201?' },
+      {
+        userId: 'usr_admin',
+        supabaseAdmin: mockDb,
+        activeProfile: { id: 'usr_admin', is_active: true },
+        agentModelId: 'openai/gpt-4o',
+        agent: { modelId: 'openai/gpt-4o', capabilities: { auditoria: true } },
+        _testPdfBuffer: CONTROLLED_PDF,
+        _testOpenRouterCompletionOverride: async ({ model, promptText }) => {
+          assert.strictEqual(model, 'openai/gpt-4o');
+          assert.ok(promptText.includes('Bloco B - 201'));
+          assert.ok(promptText.includes('1.012,00'));
+          return {
+            ok: true,
+            content: JSON.stringify({
+              total_pages_detected: 3,
+              reading_quality: 'alta',
+              evidencias_encontradas: [
+                {
+                  topic: 'Taxa total Bloco B - 201',
+                  page_reference: 'Pág. 2',
+                  quoted_excerpt: 'Unidade: Bloco B - 201 | Taxa Ordinaria: R$ 920,00 | Fundo Reserva: R$ 92,00 | Total: R$ 1.012,00',
+                  summary: 'Total de R$ 1.012,00 na página 2.',
+                  type: 'explicit_fact',
+                },
+              ],
+              informacoes_nao_encontradas: [],
+              resposta_sintetizada: 'Para a unidade Bloco B - 201 (Pág. 2), o total é de R$ 1.012,00.',
+            }),
+          };
+        },
+      }
     );
 
-    const hasGeminiKey = Boolean((process.env.GEMINI_API_KEY || process.env.API_KEY || '').trim());
+    assert.strictEqual(resSynth.ok, true);
+    assert.strictEqual(resSynth.condominio_name, 'Residencial Solaris');
+    assert.strictEqual(resSynth.metodo_leitura, 'extracao_textual_openrouter');
+    assert.strictEqual(resSynth.evidencias_encontradas?.[0]?.page_reference, 'Pág. 2');
+  });
 
-    if (!hasGeminiKey) {
-      assert.strictEqual(res.ok, false);
-      assert.strictEqual(res.error, 'gemini_api_key_missing');
-      assert.strictEqual(res.message?.includes('Gemini'), true);
+  it('3. PDF escaneado sem camada de texto reporta sem_camada_texto honestamente sem plugins OCR externos', async () => {
+    const mockDb = createControlledMockDb([
+      {
+        id: 'doc_solaris_scan',
+        condo_id: 'condo_solaris',
+        condo_name: 'Residencial Solaris',
+        drive_file_id: 'drive_pdf_scan',
+        drive_file_name: 'Ata_Escaneada.pdf',
+        category: 'atas_assembleias',
+      },
+    ]);
 
-      console.log('  [Integração Real Google Gemini]:');
-      console.log('  - Modelo Solicitado: gemini-3.8-flash');
-      console.log('  - Provedor: google');
-      console.log('  - Endpoint: ai.models.generateContent (inlineData: application/pdf)');
-      console.log('  - Status: Pendente de GEMINI_API_KEY no servidor (não homologado em produção)');
-      console.log('  - Comutação Silenciosa: Bloqueada (0 trocas de modelo)');
-    } else {
-      console.log('  [Integração Real Google Gemini]: Chave presente no ambiente.');
-      if (res.ok) {
-        assert.strictEqual(res.condominio_name, 'Residencial Solaris');
-      } else {
-        assert.ok(res.error === 'gemini_execution_error' || res.error === 'gemini_api_key_missing');
-        console.log(`  - Resultado de execução da API Google: ${res.message}`);
+    const emptyTextPdf = Buffer.from(
+      '%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n' +
+      '2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n' +
+      '3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n%%EOF',
+      'utf8'
+    );
+
+    const res = await runReadAuditoriaDocumento(
+      { condoId: 'condo_solaris', driveFileId: 'drive_pdf_scan', query: 'O que diz a ata?' },
+      {
+        userId: 'usr_admin',
+        supabaseAdmin: mockDb,
+        activeProfile: { id: 'usr_admin', is_active: true },
+        agentModelId: 'google/gemini-2.5-flash',
+        agent: { modelId: 'google/gemini-2.5-flash', capabilities: { auditoria: true } },
+        _testPdfBuffer: emptyTextPdf,
       }
-    }
+    );
+
+    assert.strictEqual(res.ok, true);
+    assert.strictEqual(res.reading_quality, 'sem_camada_texto');
+    assert.strictEqual(res.limites_processamento?.observacao_zdr?.includes('ZDR'), true);
   });
 
-  it('4. Valida bloqueio estrito de modelos descontinuados para evitar chamadas com falha garantida', () => {
-    // Modelos Gemini 1.5 e 2.0 descontinuados / desligados
-    const checkGemini15 = checkModelCapabilityForAgent('gemini-1.5-flash', { auditoria: true });
-    assert.strictEqual(checkGemini15.isCompatible, false);
-    assert.strictEqual(checkGemini15.reason?.includes('descontinuado'), true);
+  it('4. Valida bloqueio estrito de roteadores, não-ZDR e IDs legados sem prefixo OpenRouter', () => {
+    const checkRouter = checkModelCapabilityForAgent('openrouter/auto', { auditoria: true });
+    assert.strictEqual(checkRouter.isCompatible, false);
+    assert.strictEqual(checkRouter.reason?.includes('roteador'), true);
 
-    const checkGemini20 = checkModelCapabilityForAgent('gemini-2.0-flash', { auditoria: true });
-    assert.strictEqual(checkGemini20.isCompatible, false);
-    assert.strictEqual(checkGemini20.reason?.includes('descontinuado'), true);
+    const checkNoZdr = checkModelCapabilityForAgent('vendor/no-zdr', { auditoria: true });
+    assert.strictEqual(checkNoZdr.isCompatible, false);
+    assert.strictEqual(checkNoZdr.reason?.includes('Zero Data Retention'), true);
 
-    // Snapshot descontinuado da OpenAI
-    const checkGpt4Vision = checkModelCapabilityForAgent('gpt-4-vision-preview', { auditoria: true });
-    assert.strictEqual(checkGpt4Vision.isCompatible, false);
-    assert.strictEqual(checkGpt4Vision.reason?.includes('descontinuado'), true);
+    const checkLegacy = checkModelCapabilityForAgent('gemini-1.5-flash', { auditoria: true });
+    assert.strictEqual(checkLegacy.isCompatible, false);
+    assert.strictEqual(checkLegacy.reason?.includes('OpenRouter'), true);
   });
 
-  it('5. Valida homologação técnica dos modelos atuais reconhecidos em 2026', () => {
-    const g38 = resolveModelCapability('gemini-3.8-flash');
-    assert.strictEqual(g38.isValid, true);
-    assert.strictEqual(g38.canonicalModel, 'gemini-3.8-flash');
-    assert.strictEqual(g38.model?.category, 'recommended');
-    assert.strictEqual(g38.model?.supportsTools, true);
-    assert.strictEqual(g38.model?.supportsPdfReading, true);
-    assert.strictEqual(g38.model?.contextWindow, 1000000);
-    assert.strictEqual(g38.model?.maxOutputTokens, 64000);
+  it('5. Valida metadados OpenRouter para google/gemini-2.5-flash, openai/gpt-4o e openai/o3-mini', () => {
+    const g25 = resolveModelCapability('google/gemini-2.5-flash');
+    assert.strictEqual(g25.isValid, true);
+    assert.strictEqual(g25.canonicalModel, 'google/gemini-2.5-flash');
+    assert.strictEqual(g25.model?.provider, 'openrouter');
+    assert.strictEqual(g25.model?.supportsTools, true);
+    assert.strictEqual(g25.model?.auditoriaCompatible, true);
+    assert.strictEqual(g25.model?.contextWindow, 1000000);
+    assert.strictEqual(g25.model?.maxOutputTokens, 65535);
 
-    const gpt4o = resolveModelCapability('gpt-4o');
+    const gpt4o = resolveModelCapability('openai/gpt-4o');
     assert.strictEqual(gpt4o.isValid, true);
-    assert.strictEqual(gpt4o.canonicalModel, 'gpt-4o');
-    assert.strictEqual(gpt4o.model?.category, 'recommended');
-    assert.strictEqual(gpt4o.model?.supportsTools, true);
-    assert.strictEqual(gpt4o.model?.supportsPdfReading, true);
+    assert.strictEqual(gpt4o.canonicalModel, 'openai/gpt-4o');
+    assert.strictEqual(gpt4o.model?.auditoriaCompatible, true);
 
-    const o3mini = resolveModelCapability('o3-mini');
+    const o3mini = resolveModelCapability('openai/o3-mini');
     assert.strictEqual(o3mini.isValid, true);
-    assert.strictEqual(o3mini.canonicalModel, 'o3-mini');
-    assert.strictEqual(o3mini.model?.supportsTools, true);
-    assert.strictEqual(o3mini.model?.supportsPdfReading, false, 'o3-mini não pode ler PDFs');
+    assert.strictEqual(o3mini.model?.supportsTools, false);
+    assert.strictEqual(o3mini.model?.auditoriaCompatible, false);
   });
 });

@@ -51,6 +51,7 @@ export interface AuditoriaPopupProps {
   onTogglePlusMenu: () => void;
   onOpenAgentModal: () => void;
   assignedAgent?: AgentSlotData | null;
+  isAdmin?: boolean;
   memoriesList: AuditoriaMemory[];
   isLoadingMemories: boolean;
   extractingMemoryId: string | null;
@@ -150,6 +151,7 @@ export default function AuditoriaPopup({
   onTogglePlusMenu,
   onOpenAgentModal,
   assignedAgent,
+  isAdmin = false,
   memoriesList,
   isLoadingMemories,
   extractingMemoryId,
@@ -473,7 +475,7 @@ export default function AuditoriaPopup({
                               </>
                             ) : (
                               <>
-                                Oi, identifiquei {activeStageDocs.length} {activeStageDocs.length === 1 ? 'documento' : 'documentos'} nessa etapa. Como eu posso te ajudar?
+                                Nenhum agente está atribuído à etapa de <strong>{activeStage.name}</strong>. {isAdmin ? 'Use o botão "+" abaixo para atribuir um agente configurado.' : 'Solicite a um administrador que atribua um agente para esta categoria.'}
                               </>
                             )}
                           </p>
@@ -494,18 +496,18 @@ export default function AuditoriaPopup({
                             agentName={assignedAgent?.name}
                           />
                         )}
-                        <div className="flex flex-col max-w-[85%] gap-2">
+                        <div className="flex flex-col max-w-[85%] min-w-0 gap-2">
                           <div
-                            className={`p-4 rounded-2xl text-xs md:text-sm leading-relaxed ${
+                            className={`px-4 py-3 rounded-2xl text-[13px] leading-[1.55] ${
                               msg.role === 'user'
                                 ? 'bg-[#242428] border border-[#303034] text-white rounded-tr-xs ml-auto shadow-md'
                                 : 'bg-[#303034] border border-[#3f3f46] text-slate-200 rounded-tl-xs'
                             }`}
                           >
                             {msg.role === 'assistant' ? (
-                              <SafeAgentMarkdown content={msg.content} />
+                              <SafeAgentMarkdown content={msg.content} theme="dark" />
                             ) : (
-                              <p className="whitespace-pre-wrap">{msg.content}</p>
+                              <p className="whitespace-pre-wrap break-words leading-[1.55]">{msg.content}</p>
                             )}
                             <span className="block text-[10px] text-slate-400 text-right mt-1.5">
                               {msg.timestamp}
@@ -547,11 +549,11 @@ export default function AuditoriaPopup({
                     />
                   )}
 
-                  {/* Menu suspenso do botão + (Somente "Escolher Agente") */}
+                  {/* Menu suspenso do botão + (Somente "Escolher Agente" / visualização) */}
                   {isPlusMenuOpen && (
                     <div
                       ref={plusMenuRef}
-                      className="absolute bottom-14 left-0 w-52 bg-[#242428] border border-[#303034] rounded-2xl shadow-2xl py-1.5 z-30 animate-in fade-in zoom-in-95 duration-100"
+                      className="absolute bottom-14 left-0 w-56 bg-[#242428] border border-[#303034] rounded-2xl shadow-2xl py-1.5 z-30 animate-in fade-in zoom-in-95 duration-100"
                     >
                       <button
                         type="button"
@@ -562,7 +564,15 @@ export default function AuditoriaPopup({
                         className="w-full px-3.5 py-2.5 text-left text-xs font-semibold text-slate-200 hover:text-white hover:bg-[#303034] flex items-center gap-3 transition-colors cursor-pointer rounded-xl"
                       >
                         <Sparkles className="w-4 h-4 text-[#FF6600]" />
-                        <span>{assignedAgent ? 'Trocar / Desvincular Agente' : 'Escolher Agente'}</span>
+                        <span>
+                          {isAdmin
+                            ? assignedAgent
+                              ? 'Trocar / Desvincular Agente'
+                              : 'Escolher Agente'
+                            : assignedAgent
+                            ? `Agente: ${assignedAgent.name}`
+                            : 'Ver Agente da Etapa'}
+                        </span>
                       </button>
                     </div>
                   )}

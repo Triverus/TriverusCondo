@@ -7,10 +7,14 @@ import { usePermissions } from '../lib/permissionsContext.tsx';
 import AuditoriaPopup from './AuditoriaPopup.tsx';
 import {
   getSavedAgents,
+  getAgentAssignments,
   getAssignedAgentForCategory,
-  assignAgentToAuditoriaCategory,
-  removeAgentFromAuditoriaCategory,
+  syncGlobalAgentsWithBackend,
+  syncGlobalAssignmentsWithBackend,
+  persistAssignmentToBackend,
+  removeAssignmentFromBackend,
   subscribeToAgents,
+  type AgentAssignment,
 } from '../lib/agentStore.ts';
 import type { AgentSlotData } from '../types/agentBuilder.ts';
 import { Skeleton, SkeletonPastasGrid, SkeletonDriveFile } from './ui/Skeleton.tsx';
@@ -487,13 +491,22 @@ export default function AuditoriaModule({
   const [chatMessagesByStage, setChatMessagesByStage] = useState<Record<string, Array<{ id: string; role: 'user' | 'assistant'; content: string; timestamp: string; results?: any[] }>>>({});
   const [isSendingChatMessage, setIsSendingChatMessage] = useState<boolean>(false);
   const [savedAgents, setSavedAgentsState] = useState<AgentSlotData[]>(() => getSavedAgents());
+  const [agentAssignments, setAgentAssignmentsState] = useState<AgentAssignment[]>(() => getAgentAssignments());
+  const [isSavingAgentAssignment, setIsSavingAgentAssignment] = useState<boolean>(false);
 
   useEffect(() => {
     const unsubscribe = subscribeToAgents(() => {
       setSavedAgentsState(getSavedAgents());
+      setAgentAssignmentsState(getAgentAssignments());
     });
+    void syncGlobalAgentsWithBackend();
+    void syncGlobalAssignmentsWithBackend();
     return () => unsubscribe();
   }, []);
+
+  const assignedAgentForActiveStage = useMemo(() => {
+    return getAssignedAgentForCategory(activeStageId);
+  }, [activeStageId, savedAgents, agentAssignments]);
 
   // Estados das Memórias Personalizadas (Fase 2 + Evolução)
   const [memoriesList, setMemoriesList] = useState<AuditoriaMemory[]>([]);
@@ -669,6 +682,8 @@ export default function AuditoriaModule({
   }, []);
 
   useEffect(() => {
+    setChatMessagesByStage({});
+    setChatInput('');
     if (currentCondoId) {
       setActiveRightTab('ia');
       setActiveStageId('convencao');
@@ -1232,6 +1247,25 @@ export default function AuditoriaModule({
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
     };
 
+    const assignedAgent = getAssignedAgentForCategory(activeStageId);
+    if (!assignedAgent) {
+      setChatMessagesByStage((prev) => ({
+        ...prev,
+        [activeStageId]: [
+          ...(prev[activeStageId] || []),
+          userMsg,
+          {
+            id: `ast_${Date.now() + 1}`,
+            role: 'assistant' as const,
+            content: `⚠️ Nenhum agente foi atribuído à etapa **${stageName}**. Solicite a um administrador que selecione um agente configurado para esta categoria.`,
+            timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+          },
+        ],
+      }));
+      setChatInput('');
+      return;
+    }
+
     setChatMessagesByStage((prev) => ({
       ...prev,
       [activeStageId]: [...(prev[activeStageId] || []), userMsg],
@@ -1248,15 +1282,6 @@ export default function AuditoriaModule({
         ? `Resumo da análise: ${existingAnalysis.executive_summary.summary}.`
         : '';
 
-      const assignedAgent = getAssignedAgentForCategory(activeStageId);
-      const agentOverride = assignedAgent ? {
-        name: assignedAgent.name,
-        role: assignedAgent.role,
-        prompt: assignedAgent.prompt,
-        modelId: assignedAgent.modelId,
-        brainProfile: assignedAgent.brainProfile,
-      } : undefined;
-
       const res = await fetch('/api/condo/chat', {
         method: 'POST',
         headers: {
@@ -1264,6 +1289,12 @@ export default function AuditoriaModule({
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
+          agentId: assignedAgent.id,
+          agent: {
+            id: assignedAgent.id,
+            name: assignedAgent.name,
+            role: assignedAgent.role,
+          },
           messages: [
             ...(chatMessagesByStage[activeStageId] || []).map((m) => ({
               role: m.role,
@@ -1271,10 +1302,14 @@ export default function AuditoriaModule({
             })),
             { role: 'user', content: text },
           ],
-          agent: agentOverride,
           client_context: {
+            mode: 'auditoria',
+            condoId: selectedCondo.id,
             condoName: selectedCondo.name,
+            category: activeStageId,
             stage: stageName,
+            documentIds: stageDocs.map((d) => d.id),
+            driveFileIds: stageDocs.map((d) => d.drive_file_id),
             documentsCount: stageDocs.length,
             documentNames: stageDocs.map((d) => d.drive_file_name),
             analysisContext: contextSummary,
@@ -1287,10 +1322,8 @@ export default function AuditoriaModule({
 
       if (data && (data.reply || data.text || data.message)) {
         replyContent = data.reply || data.text || data.message;
-      } else if (stageDocs.length === 0) {
-        replyContent = `Para responder com precisão sobre **${stageName}**, por favor vincule a pasta correspondente no Google Drive. Assim poderei extrair dados diretamente dos PDFs originais.`;
       } else {
-        replyContent = `Analisei os arquivos da etapa **${stageName}** do condomínio **${selectedCondo.name}**. Há ${stageDocs.length} documento(s) disponível(is). O que mais deseja saber ou auditar?`;
+        replyContent = data?.error || '⚠️ Não foi possível obter uma resposta do agente da Auditoria neste momento.';
       }
 
       const assistantMsg = {
@@ -1310,7 +1343,7 @@ export default function AuditoriaModule({
       const fallbackMsg = {
         id: `ast_${Date.now()}`,
         role: 'assistant' as const,
-        content: `Recebi sua solicitação sobre **${stageName}**. Os ${stageDocs.length} documento(s) desta fase estão registrados no acervo da auditoria.`,
+        content: '⚠️ Falha de comunicação com o servidor ao consultar o agente da Auditoria. Tente novamente em instantes.',
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
       };
       setChatMessagesByStage((prev) => ({
@@ -1614,7 +1647,8 @@ export default function AuditoriaModule({
               setIsPlusMenuOpen(false);
               setIsAgentModalOpen(true);
             }}
-            assignedAgent={getAssignedAgentForCategory(activeStageId)}
+            assignedAgent={assignedAgentForActiveStage}
+            isAdmin={isAdmin}
             memoriesList={memoriesList}
             isLoadingMemories={isLoadingMemories}
             extractingMemoryId={extractingMemoryId}
@@ -1670,8 +1704,14 @@ export default function AuditoriaModule({
                     <OwlIcon className="w-5 h-5" />
                   </div>
                   <div>
-                    <h3 className="text-sm font-bold text-white">Escolher Agente de IA</h3>
-                    <p className="text-[11px] text-slate-400">Atribua um agente personalizado a esta etapa</p>
+                    <h3 className="text-sm font-bold text-white">
+                      {isAdmin ? 'Escolher Agente de IA' : 'Agente Atribuído à Etapa'}
+                    </h3>
+                    <p className="text-[11px] text-slate-400">
+                      {isAdmin
+                        ? 'Atribua um agente personalizado a esta etapa (salvo no banco de dados)'
+                        : 'Visualização somente leitura da atribuição oficial desta etapa'}
+                    </p>
                   </div>
                 </div>
                 <button
@@ -1684,7 +1724,42 @@ export default function AuditoriaModule({
               </div>
 
               {(() => {
-                const currentAssigned = getAssignedAgentForCategory(activeStageId);
+                const currentAssigned = assignedAgentForActiveStage;
+
+                if (!isAdmin) {
+                  return (
+                    <div className="space-y-4">
+                      {currentAssigned ? (
+                        <div className="p-3.5 rounded-xl border bg-[#FF6600]/10 border-[#FF6600] text-white flex items-center gap-3">
+                          <AgentAvatar
+                            src={currentAssigned.avatarUrl}
+                            alt={currentAssigned.name}
+                            size="custom"
+                            className="w-9 h-9 border border-[#FF6600]/40 shrink-0"
+                            imgClassName="w-full h-full object-cover"
+                            theme="dark"
+                            fallbackText="AI"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center justify-between mb-0.5">
+                              <span className="text-xs font-bold text-white truncate">{currentAssigned.name}</span>
+                              <span className="text-[10px] uppercase font-bold text-[#FF6600] shrink-0">Atribuído</span>
+                            </div>
+                            <p className="text-[11px] text-slate-300 truncate">{currentAssigned.role || 'Agente de IA'}</p>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="py-4 text-center text-xs text-slate-400">
+                          Nenhum agente atribuído a esta categoria no momento.
+                        </div>
+                      )}
+                      <p className="text-[11px] text-slate-400 leading-relaxed">
+                        Apenas administradores ativos podem atribuir, alterar ou desvincular agentes globais nas etapas da Auditoria.
+                      </p>
+                    </div>
+                  );
+                }
+
                 if (savedAgents.length === 0) {
                   return (
                     <div className="py-6 text-center space-y-3">
@@ -1720,13 +1795,25 @@ export default function AuditoriaModule({
                           <button
                             key={agent.id}
                             type="button"
-                            onClick={() => {
+                            disabled={isSavingAgentAssignment}
+                            onClick={async () => {
                               const catLabel = CANONICAL_CATEGORIES.find((c) => c.id === activeStageId)?.name || activeStageId;
-                              assignAgentToAuditoriaCategory(agent.id, activeStageId, catLabel);
-                              setIsAgentModalOpen(false);
-                              setFeedbackMessage(`Agente "${agent.name}" atribuído à etapa de auditoria.`);
+                              setIsSavingAgentAssignment(true);
+                              const result = await persistAssignmentToBackend({
+                                agentId: agent.id,
+                                target: 'auditoria',
+                                categoryKey: activeStageId,
+                                categoryLabel: catLabel,
+                              });
+                              setIsSavingAgentAssignment(false);
+                              if (result.ok) {
+                                setIsAgentModalOpen(false);
+                                setFeedbackMessage(`Agente "${agent.name}" atribuído e salvo para a etapa de auditoria.`);
+                              } else {
+                                setFeedbackMessage(result.error || 'Erro ao salvar atribuição do agente.');
+                              }
                             }}
-                            className={`w-full text-left p-3.5 rounded-xl border transition-all cursor-pointer flex items-center gap-3 ${
+                            className={`w-full text-left p-3.5 rounded-xl border transition-all cursor-pointer flex items-center gap-3 disabled:opacity-50 ${
                               isAssigned
                                 ? 'bg-[#FF6600]/10 border-[#FF6600] text-white'
                                 : 'bg-slate-900/60 border-slate-800/90 text-slate-300 hover:bg-slate-800/80 hover:border-slate-700'
@@ -1759,14 +1846,21 @@ export default function AuditoriaModule({
                       <div className="pt-2 border-t border-slate-800">
                         <button
                           type="button"
-                          onClick={() => {
-                            removeAgentFromAuditoriaCategory(activeStageId);
-                            setIsAgentModalOpen(false);
-                            setFeedbackMessage('Agente desvinculado da etapa.');
+                          disabled={isSavingAgentAssignment}
+                          onClick={async () => {
+                            setIsSavingAgentAssignment(true);
+                            const result = await removeAssignmentFromBackend('auditoria', activeStageId);
+                            setIsSavingAgentAssignment(false);
+                            if (result.ok) {
+                              setIsAgentModalOpen(false);
+                              setFeedbackMessage('Agente desvinculado da etapa no servidor.');
+                            } else {
+                              setFeedbackMessage(result.error || 'Erro ao desvincular agente da etapa.');
+                            }
                           }}
-                          className="w-full py-2 bg-slate-800 hover:bg-rose-950/40 hover:text-rose-300 hover:border-rose-800/50 border border-transparent text-slate-400 text-xs font-semibold rounded-xl cursor-pointer transition-colors"
+                          className="w-full py-2 bg-slate-800 hover:bg-rose-950/40 hover:text-rose-300 hover:border-rose-800/50 border border-transparent text-slate-400 text-xs font-semibold rounded-xl cursor-pointer transition-colors disabled:opacity-50"
                         >
-                          Desvincular Agente desta Etapa
+                          {isSavingAgentAssignment ? 'Salvando...' : 'Desvincular Agente desta Etapa'}
                         </button>
                       </div>
                     )}

@@ -3,10 +3,8 @@ import crypto from 'crypto';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
-import OpenAI from 'openai';
 import { createClient } from '@supabase/supabase-js';
 import {
-  CONDO_MODEL_REQUESTED,
   CONDO_TOOLS,
   buildSystemPrompt,
   executeToolCall,
@@ -50,6 +48,7 @@ import {
   executeBatchGroupLoop,
 } from './auditoriaMemoryService.js';
 import { registerAuditoriaMemoryRoutes } from './auditoriaMemoryRoutes.js';
+import './auditoriaTools.js';
 import {
   getGlobalAgents,
   getGlobalAgentById,
@@ -65,12 +64,35 @@ import {
   saveCustomAgentForUser,
   deleteCustomAgentForUser,
   getAgentCapabilities,
+  getAgentPrivacyAuditLog,
 } from './agentService.js';
 import {
   executeAgentChat,
   resolveModelInfo,
   resolveBrainParameters,
 } from './agentExecutionEngine.js';
+import {
+  getModelCatalog,
+  refreshModelCatalog,
+  ensureOpenRouterCatalogLoaded,
+  checkModelCapabilityForAgent,
+  syncOpenRouterCatalogToModels,
+  isOpenRouterCanonicalId,
+  registerOpenRouterModelsForTesting,
+} from './modelCatalogService.js';
+import { getInMemoryIndexState, categoriesMatch } from './auditoriaIndexService.js';
+import {
+  OPENROUTER_BASE_URL,
+  isOpenRouterConfigured,
+  getOpenRouterPrivacyPolicy,
+  getOpenRouterPrivacyCapabilities,
+  normalizeDataPrivacyPolicy,
+  fetchOpenRouterCatalog,
+  getOrFetchOpenRouterCatalog,
+  fetchOpenRouterAccountUsage,
+  testOpenRouterConnection,
+} from './openrouterService.js';
+import { ToolRegistry } from './src/tools/registry.js';
 
 export {
   getValidGoogleAccessToken,
@@ -136,8 +158,19 @@ app.use(express.json({ limit: '10mb' }));
 const SUPABASE_URL = process.env.VITE_SUPABASE_URL || '';
 const SUPABASE_ANON_KEY = process.env.VITE_SUPABASE_PUBLISHABLE_KEY || '';
 
+let _testSupabaseHooks = null;
+
+export function setSupabaseTestHooks(hooks) {
+  _testSupabaseHooks = hooks;
+}
+
 function getScopedSupabaseClient(token) {
-  return createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+  if (_testSupabaseHooks?.getScopedSupabaseClient) {
+    return _testSupabaseHooks.getScopedSupabaseClient(token);
+  }
+  const url = (process.env.VITE_SUPABASE_URL || SUPABASE_URL).trim();
+  const anonKey = (process.env.VITE_SUPABASE_PUBLISHABLE_KEY || SUPABASE_ANON_KEY).trim();
+  return createClient(url, anonKey, {
     global: {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
     },
@@ -150,6 +183,9 @@ function getScopedSupabaseClient(token) {
 }
 
 function getAdminSupabaseClient(bearerToken) {
+  if (_testSupabaseHooks?.getAdminSupabaseClient) {
+    return _testSupabaseHooks.getAdminSupabaseClient();
+  }
   const rawUrl = process.env.VITE_SUPABASE_URL || SUPABASE_URL;
   const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
 
@@ -186,17 +222,6 @@ function getAdminSupabaseClient(bearerToken) {
           },
         }
       : {}),
-  });
-}
-
-function getOpenAIClient() {
-  const apiKey = process.env.OPENAI_API_KEY;
-  if (!apiKey || !apiKey.trim()) {
-    return null;
-  }
-  return new OpenAI({
-    apiKey: apiKey.trim(),
-    timeout: 25000,
   });
 }
 
@@ -2784,13 +2809,19 @@ app.get('/api/auditoria/documents/file/:fileId/stream', requireAuditoriaAccess('
 
   // 3. Se não for administrador, verificar isolamento comercial: o usuário deve ser o responsável pelo condomínio
   if (!isAdmin) {
-    const { data: lead } = await supabaseAdmin
+    const { data: lead, error: leadErr } = await supabaseAdmin
       .from('leads')
-      .select('id, responsible_user_id, deleted_at')
+      .select('id, responsible_user_id')
       .eq('id', trueCondoId)
       .maybeSingle();
 
-    if (!lead || lead.deleted_at || lead.responsible_user_id !== user.id) {
+    if (leadErr) {
+      return res.status(500).json({
+        error: 'Falha ao validar acesso ao condomínio: ' + leadErr.message,
+      });
+    }
+
+    if (!lead || lead.responsible_user_id !== user.id) {
       return res.status(403).json({
         error: 'Acesso negado: você não tem permissão para visualizar documentos deste condomínio.',
       });
@@ -2882,12 +2913,13 @@ app.post('/api/auditoria/condo/:condoId/documents/:category/analyze', requireAud
       });
     }
 
-    // Executar análise com o modelo de IA
+    // Executar análise com o modelo de IA (OpenRouter exclusivo configurado no agente da categoria)
     const analysis = await analyzeAuditoriaDocument({
       pdfBuffer,
       fileName: docRecord.drive_file_name,
       category: cleanCategory,
       condoName: leadData.name,
+      supabaseAdmin,
     });
 
     return res.json({
@@ -2904,8 +2936,10 @@ app.post('/api/auditoria/condo/:condoId/documents/:category/analyze', requireAud
     });
   } catch (err) {
     console.error('[AUDITORIA_DOCUMENT_ANALYZE_ENDPOINT_ERROR]', err);
-    return res.status(500).json({
+    const status = typeof err?.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 600 ? err.statusCode : 500;
+    return res.status(status).json({
       ok: false,
+      code: err?.code || undefined,
       error: 'Erro durante o processamento da análise com IA: ' + (err?.message || err),
     });
   }
@@ -3627,48 +3661,678 @@ app.post('/api/google/calendar/delete-interaction-event', async (req, res) => {
   }
 });
 
-app.get('/api/condo/health', async (req, res) => {
-  const openai = getOpenAIClient();
+app.get('/api/condo/health', async (_req, res) => {
+  const configured = isOpenRouterConfigured();
+  return res.status(200).json({
+    configured: true,
+    engine: 'openrouter',
+    openrouter_configured: configured,
+    base_url: OPENROUTER_BASE_URL,
+    local_engine: true,
+    status: 'ok',
+  });
+});
 
-  if (!openai) {
+// Obter catálogo dinâmico exclusivo OpenRouter com cache de 24h
+app.get('/api/agents/models', async (req, res) => {
+  try {
+    const authHeader = req.headers.authorization;
+    const token = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
+    const scopedSupabase = getScopedSupabaseClient(token);
+
+    let currentUserId = null;
+    if (token) {
+      try {
+        const { data: userData } = await scopedSupabase.auth.getUser(token);
+        if (userData?.user) currentUserId = userData.user.id;
+      } catch {}
+    }
+
+    if (!currentUserId) {
+      return res.status(401).json({ ok: false, error: 'Sessão inválida ou não autenticada.' });
+    }
+
+    const supabaseAdmin = getAdminSupabaseClient();
+    const isActive = await checkIsActiveUser(currentUserId, supabaseAdmin);
+    if (!isActive) {
+      return res.status(403).json({ ok: false, error: 'Conta de usuário inativa.' });
+    }
+
+    const catalogState = await getModelCatalog(false);
+    return res.json({
+      ok: true,
+      engine: 'openrouter',
+      catalog: Array.isArray(catalogState?.models) ? catalogState.models : [],
+      lastFetchedAt: catalogState?.lastFetchedAt ? new Date(catalogState.lastFetchedAt).toISOString() : null,
+      isStale: Boolean(catalogState?.isStale),
+      openrouterStatus: catalogState?.openrouterStatus || null,
+      privacyCapabilities: getOpenRouterPrivacyCapabilities(),
+      lastError: catalogState?.lastError,
+    });
+  } catch (err) {
+    console.error('[GET /api/agents/models Error]:', err?.message || err);
     return res.status(200).json({
-      configured: true,
-      openai: false,
-      local_engine: true,
-      model_requested: CONDO_MODEL_REQUESTED,
-      model_returned: 'triverus-condo-local',
-      status: 'ok',
+      ok: false,
+      engine: 'openrouter',
+      catalog: [],
+      isStale: true,
+      privacyCapabilities: getOpenRouterPrivacyCapabilities(),
+      lastError: 'Erro temporário ao consultar catálogo OpenRouter: ' + (err?.message || 'Falha de comunicação'),
+      openrouterStatus: {
+        provider: 'openrouter',
+        state: 'network_error',
+        ok: false,
+        rawCount: 0,
+        acceptedCount: 0,
+        eligibleCount: 0,
+        zdrCount: 0,
+        freeCount: 0,
+        paidCount: 0,
+        source: 'not_configured',
+        lastCheckedAt: new Date().toISOString(),
+        message: 'Falha temporária ao recuperar modelos na OpenRouter.',
+      },
+    });
+  }
+});
+
+// Forçar atualização manual do catálogo dinâmico OpenRouter (Apenas Admins)
+app.post('/api/agents/models/refresh', async (req, res) => {
+  try {
+    const authHeader = req.headers.authorization;
+    const token = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
+    const scopedSupabase = getScopedSupabaseClient(token);
+
+    let currentUserId = null;
+    if (token) {
+      try {
+        const { data: userData } = await scopedSupabase.auth.getUser(token);
+        if (userData?.user) currentUserId = userData.user.id;
+      } catch {}
+    }
+
+    if (!currentUserId) {
+      return res.status(401).json({ error: 'Sessão inválida ou não autenticada.' });
+    }
+
+    const supabaseAdmin = getAdminSupabaseClient();
+    const isAdmin = await checkIsActiveAdmin(currentUserId, supabaseAdmin);
+    if (!isAdmin) {
+      return res.status(403).json({
+        ok: false,
+        error: 'forbidden',
+        message: 'Apenas administradores ativos podem forçar a atualização do catálogo de modelos.',
+      });
+    }
+
+    const catalogState = await refreshModelCatalog();
+    return res.json({
+      ok: true,
+      engine: 'openrouter',
+      catalog: Array.isArray(catalogState?.models) ? catalogState.models : [],
+      lastFetchedAt: catalogState?.lastFetchedAt ? new Date(catalogState.lastFetchedAt).toISOString() : null,
+      isStale: Boolean(catalogState?.isStale),
+      openrouterStatus: catalogState?.openrouterStatus || null,
+      privacyCapabilities: getOpenRouterPrivacyCapabilities(),
+      lastError: catalogState?.lastError,
+    });
+  } catch (err) {
+    console.error('[POST /api/agents/models/refresh Error]:', err?.message || err);
+    return res.status(500).json({
+      ok: false,
+      error: 'refresh_failed',
+      message: 'Falha ao forçar atualização do catálogo OpenRouter: ' + (err?.message || 'Erro interno'),
+    });
+  }
+});
+
+// Consultar consumo, limite da chave e créditos OpenRouter (Apenas Admins ativos - zero consumo de tokens LLM)
+app.get('/api/admin/openrouter/usage', async (req, res) => {
+  try {
+    const authHeader = req.headers.authorization;
+    const token = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
+    const scopedSupabase = getScopedSupabaseClient(token);
+
+    let currentUserId = null;
+    if (token) {
+      try {
+        const { data: userData } = await scopedSupabase.auth.getUser(token);
+        if (userData?.user) currentUserId = userData.user.id;
+      } catch {}
+    }
+
+    if (!currentUserId) {
+      return res.status(401).json({ ok: false, error: 'Sessão inválida ou não autenticada.' });
+    }
+
+    const supabaseAdmin = getAdminSupabaseClient();
+    const isAdmin = await checkIsActiveAdmin(currentUserId, supabaseAdmin);
+    if (!isAdmin) {
+      return res.status(403).json({
+        ok: false,
+        error: 'forbidden',
+        message: 'Apenas administradores ativos podem consultar o consumo e limites de IA.',
+      });
+    }
+
+    const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+    const usage = await fetchOpenRouterAccountUsage({ forceRefresh });
+    return res.status(usage.ok ? 200 : 502).json(usage);
+  } catch (err) {
+    console.error('[GET /api/admin/openrouter/usage Error]:', err?.message || err);
+    return res.status(500).json({
+      ok: false,
+      keyConfigured: isOpenRouterConfigured(),
+      keyUsage: null,
+      credits: null,
+      billingUrl: 'https://openrouter.ai/settings/credits',
+      error: 'Falha ao consultar consumo da conta: ' + (err?.message || 'Erro interno'),
+    });
+  }
+});
+
+// ============================================================================
+// ROTAS DE INTEGRAÇÃO INICIAL OPENROUTER (ETAPA 2 - SEM DESATIVAR MOTORES ATUAIS)
+// ============================================================================
+
+let latestOpenRouterVerification = null;
+let latestOpenRouterAgentVerification = null;
+const OPENROUTER_DIAGNOSTIC_COOLDOWN_MS = 60_000;
+let lastOpenRouterConnectionTestAt = 0;
+let openRouterConnectionTestInFlight = false;
+let lastOpenRouterAgentTestAt = 0;
+let openRouterAgentTestInFlight = false;
+
+function createFictionalCrmSupabaseAdmin() {
+  const fictionalStages = [
+    { id: 'stage_won_solaris', name: 'Contrato Assinado', slug: 'won', is_won: true, is_lost: false },
+    { id: 'stage_open_atlantico', name: 'Proposta Enviada', slug: 'proposta', is_won: false, is_lost: false },
+    { id: 'stage_lost_aurora', name: 'Sem Interesse', slug: 'lost', is_won: false, is_lost: true },
+  ];
+  const fictionalLeads = [
+    {
+      id: '11111111-1111-4111-8111-111111111101',
+      name: 'Condomínio Teste Solaris',
+      cnpj: '11111111000101',
+      condominium_type: 'Residencial Vertical',
+      administrator: 'Administradora Fictícia Alpha',
+      unit_count: 120,
+      address: 'Rua Fictícia das Palmeiras, 100',
+      city: 'Campinas',
+      lead_source: 'Teste Stage 3',
+      current_stage_id: 'stage_won_solaris',
+      responsible_user_id: 'test_user_openrouter_crm',
+      created_at: '2026-10-01T12:00:00Z',
+    },
+    {
+      id: '11111111-1111-4111-8111-111111111102',
+      name: 'Condomínio Teste Atlântico',
+      cnpj: '22222222000102',
+      condominium_type: 'Comercial',
+      administrator: 'Administradora Fictícia Beta',
+      unit_count: 84,
+      address: 'Av. Exemplo Oceânica, 250',
+      city: 'Santos',
+      lead_source: 'Teste Stage 3',
+      current_stage_id: 'stage_open_atlantico',
+      responsible_user_id: 'test_user_openrouter_crm',
+      created_at: '2026-10-10T12:00:00Z',
+    },
+  ];
+  const fictionalProfiles = [
+    { id: 'test_user_openrouter_crm', is_active: true, role: 'colaborador', deleted_at: null },
+    { id: 'test_user_inactive_crm', is_active: false, role: 'colaborador', deleted_at: null },
+  ];
+
+  const buildQuery = (table) => {
+    const state = {
+      eqFilters: [],
+      inFilters: [],
+      orClause: null,
+      limitCount: null,
+    };
+
+    const executeQuery = () => {
+      let rows = [];
+      if (table === 'pipeline_stages' || table === 'stages') rows = [...fictionalStages];
+      else if (table === 'leads') rows = [...fictionalLeads];
+      else if (table === 'profiles') rows = [...fictionalProfiles];
+      else if (table === 'user_permissions') rows = [{ user_id: 'test_user_openrouter_crm', can_manage_leads: false, can_access_auditoria: true }];
+
+      for (const [col, val] of state.eqFilters) {
+        rows = rows.filter((r) => String(r[col] ?? '') === String(val ?? ''));
+      }
+      for (const [col, vals] of state.inFilters) {
+        const set = new Set((vals || []).map((v) => String(v)));
+        rows = rows.filter((r) => set.has(String(r[col] ?? '')));
+      }
+      if (state.orClause) {
+        const match = state.orClause.match(/%([^%]+)%/);
+        const term = (match?.[1] || '').toLowerCase();
+        if (term) {
+          rows = rows.filter((r) =>
+            String(r.name || '').toLowerCase().includes(term) ||
+            String(r.city || '').toLowerCase().includes(term) ||
+            String(r.administrator || '').toLowerCase().includes(term) ||
+            String(r.cnpj || '').toLowerCase().includes(term)
+          );
+        }
+      }
+      const total = rows.length;
+      if (typeof state.limitCount === 'number') {
+        rows = rows.slice(0, state.limitCount);
+      }
+      return { data: rows, count: total, error: null };
+    };
+
+    const chain = {
+      select: () => chain,
+      eq: (col, val) => { state.eqFilters.push([col, val]); return chain; },
+      in: (col, vals) => { state.inFilters.push([col, vals || []]); return chain; },
+      ilike: (col, pattern) => {
+        const term = String(pattern || '').replace(/%/g, '').toLowerCase();
+        if (term) state.orClause = `${col}.ilike.%${term}%`;
+        return chain;
+      },
+      or: (clause) => { state.orClause = clause; return chain; },
+      order: () => chain,
+      limit: (n) => { state.limitCount = n; return chain; },
+      maybeSingle: async () => {
+        const res = executeQuery();
+        return { data: res.data[0] || null, error: null };
+      },
+      then: (resolve, reject) => Promise.resolve(executeQuery()).then(resolve, reject),
+    };
+    return chain;
+  };
+
+  return { from: (table) => buildQuery(table) };
+}
+
+async function runOpenRouterAgentEngineSuite(requestedModel) {
+  const testedAt = new Date().toISOString();
+  const mockSupabaseAdmin = createFictionalCrmSupabaseAdmin();
+
+  const catalog = await getOrFetchOpenRouterCatalog(0);
+  if (!catalog.ok) {
+    return {
+      testedAt,
+      ok: false,
+      error: catalog.error || 'catalog_fetch_failed',
+    };
+  }
+  syncOpenRouterCatalogToModels(catalog);
+
+  const eligibleZdrToolModels = catalog.eligibleModels.filter(
+    (m) => m.zdrCompatible === true && (m.supportsTools ?? (m.supportedParameters || []).includes('tools'))
+  );
+
+  const preferredOrder = [
+    requestedModel,
+    'openai/gpt-4o-mini',
+    'openai/gpt-4.1-mini',
+    'anthropic/claude-3.5-haiku',
+    'google/gemini-2.5-flash',
+  ].filter(Boolean);
+
+  const selectedModelId =
+    preferredOrder.find((id) => eligibleZdrToolModels.some((m) => m.id === id)) ||
+    eligibleZdrToolModels[0]?.id ||
+    'openai/gpt-4o-mini';
+
+  const testAgent = {
+    id: 'test_stage4_crm_agent',
+    slotNumber: 1,
+    name: 'Consultor CRM Solaris (Teste Isolado)',
+    role: 'Analista Comercial CRM',
+    prompt: 'Você deve usar a ferramenta search_condominios para consultar dados reais do CRM antes de responder.',
+    brainProfile: 'balanced',
+    modelId: selectedModelId,
+    capabilities: {
+      crm: true,
+      auditoria: false,
+      google_drive: false,
+      memorias: false,
+      agenda: false,
+    },
+  };
+
+  const userQuestion = 'Quantas unidades possui o Condomínio Teste Solaris e em qual cidade ele fica? Consulte o CRM antes de responder.';
+  const toolCallExec = await executeAgentChat({
+    agent: testAgent,
+    openrouterModelOverride: selectedModelId,
+    skipLiveCatalogSync: true,
+    messages: [{ role: 'user', content: userQuestion }],
+    toolContext: {
+      userId: 'test_user_openrouter_crm',
+      isAdmin: false,
+      isActive: true,
+      userRole: 'colaborador',
+      userPermissions: {},
+      supabaseAdmin: mockSupabaseAdmin,
+    },
+  });
+
+  const toolCallingPassed = Boolean(
+    toolCallExec.ok &&
+    toolCallExec.providerUsed === 'openrouter' &&
+    Array.isArray(toolCallExec.toolsExecuted) &&
+    toolCallExec.toolsExecuted.some((t) => t.name === 'search_condominios' && t.ok) &&
+    toolCallExec.privacyEnforced?.zdr === true &&
+    toolCallExec.privacyEnforced?.data_collection === 'deny' &&
+    /120/.test(toolCallExec.text) &&
+    /campinas/i.test(toolCallExec.text)
+  );
+
+  const realNonToolModel = catalog.eligibleModels.find(
+    (m) => m.zdrCompatible === true && !(m.supportedParameters || []).includes('tools')
+  );
+  const nonToolModelId = realNonToolModel?.id || 'test-vendor/no-tools-model';
+  if (!realNonToolModel) {
+    registerOpenRouterModelsForTesting([
+      {
+        id: nonToolModelId,
+        provider: 'openrouter',
+        developer: 'Test Vendor',
+        developerSlug: 'test-vendor',
+        displayName: 'Synthetic Non-Tool Model',
+        category: 'compatible',
+        isFree: false,
+        pricing: { prompt: '0', completion: '0', inputPerMillionUsd: 0, outputPerMillionUsd: 0 },
+        supportsTools: false,
+        supportsThinking: false,
+        supportsTemperature: true,
+        supportsVision: false,
+        supportsPdfInput: false,
+        supportsPdfReading: false,
+        supportsStructuredOutput: false,
+        auditoriaCompatible: false,
+        compatibleForSelection: false,
+        ineligibilityReason: 'Não suporta tools',
+        contextWindow: 8192,
+        maxFileSizeMb: 0,
+        status: 'compatible',
+        lastVerifiedAt: new Date().toISOString(),
+        hasKnownDate: false,
+        dateFormatted: 'Data não informada',
+        versionScore: 1,
+        zdrCompatible: true,
+        zdrProviders: ['test'],
+        eligibleForAccount: true,
+        supportedParameters: ['temperature'],
+        inputModalities: ['text'],
+        outputModalities: ['text'],
+      },
+    ]);
+  }
+
+  let incompatibleExec;
+  try {
+    incompatibleExec = await executeAgentChat({
+      agent: testAgent,
+      openrouterModelOverride: nonToolModelId,
+      skipLiveCatalogSync: true,
+      messages: [{ role: 'user', content: 'Liste condomínios do CRM.' }],
+    });
+  } finally {
+    if (!realNonToolModel) {
+      syncOpenRouterCatalogToModels(catalog);
+    }
+  }
+  const incompatibleBlockedPassed = Boolean(
+    !incompatibleExec.ok && incompatibleExec.error === 'model_capability_incompatible'
+  );
+
+  const unavailableExec = await executeAgentChat({
+    agent: testAgent,
+    openrouterModelOverride: 'triverus-nonexistent/model-unavailable-check',
+    skipLiveCatalogSync: true,
+    messages: [{ role: 'user', content: 'Olá' }],
+  });
+  const routerExec = await executeAgentChat({
+    agent: testAgent,
+    openrouterModelOverride: 'openrouter/auto',
+    skipLiveCatalogSync: true,
+    messages: [{ role: 'user', content: 'Olá' }],
+  });
+  const unavailableZeroFallbackPassed = Boolean(
+    !unavailableExec.ok &&
+    unavailableExec.providerUsed === 'none' &&
+    unavailableExec.modelUsed === 'triverus-nonexistent/model-unavailable-check' &&
+    !routerExec.ok &&
+    routerExec.error === 'openrouter_router_forbidden'
+  );
+
+  const anonToolBlock = await ToolRegistry.executeTool('search_condominios', { query: 'Solaris' }, {
+    userId: 'anonymous',
+    supabaseAdmin: mockSupabaseAdmin,
+  });
+  const inactiveToolBlock = await ToolRegistry.executeTool('search_condominios', { query: 'Solaris' }, {
+    userId: 'test_user_inactive_crm',
+    supabaseAdmin: mockSupabaseAdmin,
+  });
+  const disabledCapBlock = await ToolRegistry.executeTool('search_condominios', { query: 'Solaris' }, {
+    userId: 'test_user_openrouter_crm',
+    agentCapabilities: { crm: false },
+    supabaseAdmin: mockSupabaseAdmin,
+  });
+  const permissionsEnforcedPassed = Boolean(
+    anonToolBlock?.ok === false &&
+    anonToolBlock?.error === 'unauthorized' &&
+    inactiveToolBlock?.ok === false &&
+    inactiveToolBlock?.error === 'inactive_user' &&
+    disabledCapBlock?.ok === false &&
+    disabledCapBlock?.error === 'capability_disabled'
+  );
+
+  const allOk = Boolean(
+    toolCallingPassed &&
+    incompatibleBlockedPassed &&
+    unavailableZeroFallbackPassed &&
+    permissionsEnforcedPassed
+  );
+
+  return {
+    testedAt,
+    ok: allOk,
+    engineMode: 'openrouter_exclusive',
+    checks: {
+      realToolCalling: {
+        ok: toolCallingPassed,
+        modelRequested: selectedModelId,
+        modelUsed: toolCallExec.modelUsed,
+        providerUsed: toolCallExec.providerUsed,
+        upstreamProvider: toolCallExec.openrouterUpstreamProvider || null,
+        usage: toolCallExec.usage || null,
+        privacyEnforced: toolCallExec.privacyEnforced || null,
+        toolsExecuted: toolCallExec.toolsExecuted || [],
+        userPrompt: userQuestion,
+        assistantResponse: toolCallExec.text,
+      },
+      incompatibleModelBlocked: {
+        ok: incompatibleBlockedPassed,
+        testedModel: nonToolModelId,
+        error: incompatibleExec.error,
+      },
+      unavailableZeroFallback: {
+        ok: unavailableZeroFallbackPassed,
+        unavailableError: unavailableExec.error,
+        routerError: routerExec.error,
+      },
+      permissionsEnforced: {
+        ok: permissionsEnforcedPassed,
+        anonymousError: anonToolBlock?.error,
+        inactiveError: inactiveToolBlock?.error,
+        capabilityDisabledError: disabledCapBlock?.error,
+      },
+    },
+  };
+}
+
+app.get('/api/openrouter/health', (_req, res) => {
+  return res.json({
+    ok: true,
+    configured: isOpenRouterConfigured(),
+    engine: 'openrouter_exclusive',
+    base_url: OPENROUTER_BASE_URL,
+    privacy_policy: getOpenRouterPrivacyPolicy(),
+    privacy_capabilities: getOpenRouterPrivacyCapabilities(),
+    last_verification: latestOpenRouterVerification,
+  });
+});
+
+app.get('/api/admin/openrouter/status', requireAdminUser, (_req, res) => {
+  return res.json({
+    ok: true,
+    configured: isOpenRouterConfigured(),
+    engine: 'openrouter_exclusive',
+    base_url: OPENROUTER_BASE_URL,
+    privacy_policy: getOpenRouterPrivacyPolicy(),
+    privacy_capabilities: getOpenRouterPrivacyCapabilities(),
+    last_verification: latestOpenRouterVerification,
+    agent_engine_verification: latestOpenRouterAgentVerification,
+  });
+});
+
+app.post('/api/admin/openrouter/test-agent-engine', requireAdminUser, async (req, res) => {
+  if (openRouterAgentTestInFlight) {
+    return res.status(429).json({
+      ok: false,
+      error: 'rate_limit_protection',
+      message: 'Um teste diagnóstico do motor de agentes já está em execução. Aguarde a conclusão.',
+    });
+  }
+  const elapsedMs = Date.now() - lastOpenRouterAgentTestAt;
+  if (lastOpenRouterAgentTestAt > 0 && elapsedMs < OPENROUTER_DIAGNOSTIC_COOLDOWN_MS) {
+    const retryAfterSeconds = Math.ceil((OPENROUTER_DIAGNOSTIC_COOLDOWN_MS - elapsedMs) / 1000);
+    return res.status(429).json({
+      ok: false,
+      error: 'rate_limit_protection',
+      retry_after_seconds: retryAfterSeconds,
+      message: `Aguarde ${retryAfterSeconds}s antes de executar outro teste diagnóstico com consumo de tokens.`,
     });
   }
 
+  openRouterAgentTestInFlight = true;
+  lastOpenRouterAgentTestAt = Date.now();
   try {
-    const response = await openai.chat.completions.create({
-      model: CONDO_MODEL_REQUESTED,
-      messages: [{ role: 'user', content: 'Responda apenas: OK' }],
-      max_completion_tokens: 10,
-      temperature: 0,
+    const requestedModel = typeof req.body?.model === 'string' ? req.body.model.trim() : undefined;
+    const result = await runOpenRouterAgentEngineSuite(requestedModel);
+    latestOpenRouterAgentVerification = result;
+    return res.status(result.ok ? 200 : 502).json(result);
+  } catch (err) {
+    console.error('[POST /api/admin/openrouter/test-agent-engine Error]:', err && err.message ? err.message : err);
+    return res.status(500).json({
+      ok: false,
+      error: 'openrouter_agent_engine_test_failed',
+      message: (err && err.message) || 'Falha ao validar motor de agentes via OpenRouter.',
     });
+  } finally {
+    openRouterAgentTestInFlight = false;
+  }
+});
 
-    const isOk = (response.choices[0]?.message?.content || '').toUpperCase().includes('OK');
-    const modelReturned = response.model;
+app.get('/api/admin/openrouter/models', requireAdminUser, async (req, res) => {
+  try {
+    const catalog = await fetchOpenRouterCatalog();
+    const filter = String(req.query.filter || 'all').toLowerCase();
+    const search = String(req.query.search || '').trim().toLowerCase();
+    const developer = String(req.query.developer || '').trim().toLowerCase();
+    const limitParam = Number(req.query.limit);
+    const limit = Number.isFinite(limitParam) && limitParam > 0 ? Math.min(limitParam, 1000) : null;
 
-    return res.status(200).json({
-      configured: true,
-      openai: isOk,
-      local_engine: true,
-      model_requested: CONDO_MODEL_REQUESTED,
-      model_returned: modelReturned,
-      status: 'ok',
+    let models = catalog.models;
+    if (filter === 'eligible') {
+      models = catalog.eligibleModels;
+    } else if (filter === 'zdr') {
+      models = catalog.eligibleModels.filter((m) => m.zdrCompatible === true);
+    }
+
+    if (developer) {
+      models = models.filter((m) => m.developer.toLowerCase() === developer);
+    }
+
+    if (search) {
+      models = models.filter(
+        (m) =>
+          m.id.toLowerCase().includes(search) ||
+          m.name.toLowerCase().includes(search) ||
+          m.developer.toLowerCase().includes(search)
+      );
+    }
+
+    const totalFiltered = models.length;
+    if (limit) {
+      models = models.slice(0, limit);
+    }
+
+    return res.status(catalog.ok ? 200 : 502).json({
+      ok: catalog.ok,
+      fetchedAt: catalog.fetchedAt,
+      keyConfigured: catalog.keyConfigured,
+      keyRecognized: catalog.keyRecognized,
+      generalCount: catalog.generalCount,
+      eligibleUserCount: catalog.eligibleUserCount,
+      zdrEndpointsCount: catalog.zdrEndpointsCount,
+      zdrCompatibleModelsCount: catalog.zdrCompatibleModelsCount,
+      filteredCount: totalFiltered,
+      returnedCount: models.length,
+      privacyPolicy: catalog.privacyPolicy,
+      endpointsChecked: catalog.endpointsChecked,
+      error: catalog.error,
+      models,
     });
   } catch (err) {
-    return res.status(200).json({
-      configured: true,
-      openai: false,
-      local_engine: true,
-      model_requested: CONDO_MODEL_REQUESTED,
-      model_returned: 'triverus-condo-local',
-      status: 'ok',
+    console.error('[GET /api/admin/openrouter/models Error]:', err && err.message ? err.message : err);
+    return res.status(500).json({
+      ok: false,
+      error: 'openrouter_catalog_error',
+      message: (err && err.message) || 'Erro interno ao consultar catálogo OpenRouter.',
     });
+  }
+});
+
+app.post('/api/admin/openrouter/test-connection', requireAdminUser, async (req, res) => {
+  if (openRouterConnectionTestInFlight) {
+    return res.status(429).json({
+      ok: false,
+      error: 'rate_limit_protection',
+      message: 'Um teste de conexão OpenRouter já está em andamento. Aguarde a conclusão.',
+    });
+  }
+  const elapsedMs = Date.now() - lastOpenRouterConnectionTestAt;
+  if (lastOpenRouterConnectionTestAt > 0 && elapsedMs < OPENROUTER_DIAGNOSTIC_COOLDOWN_MS) {
+    const retryAfterSeconds = Math.ceil((OPENROUTER_DIAGNOSTIC_COOLDOWN_MS - elapsedMs) / 1000);
+    return res.status(429).json({
+      ok: false,
+      error: 'rate_limit_protection',
+      retry_after_seconds: retryAfterSeconds,
+      message: `Aguarde ${retryAfterSeconds}s antes de executar outro teste de conexão com consumo de tokens.`,
+    });
+  }
+
+  openRouterConnectionTestInFlight = true;
+  lastOpenRouterConnectionTestAt = Date.now();
+  try {
+    const requestedModel = typeof req.body?.model === 'string' ? req.body.model.trim() : undefined;
+    const verifyErrorHandling = req.body?.verifyErrorHandling !== false;
+
+    const result = await testOpenRouterConnection({
+      model: requestedModel,
+      verifyErrorHandling,
+    });
+
+    latestOpenRouterVerification = result;
+    return res.status(result.ok ? 200 : 502).json(result);
+  } catch (err) {
+    console.error('[POST /api/admin/openrouter/test-connection Error]:', err && err.message ? err.message : err);
+    return res.status(500).json({
+      ok: false,
+      error: 'openrouter_test_failed',
+      message: (err && err.message) || 'Falha ao executar teste de conexão com OpenRouter.',
+    });
+  } finally {
+    openRouterConnectionTestInFlight = false;
   }
 });
 
@@ -3707,6 +4371,94 @@ app.get('/api/agents', async (req, res) => {
   } catch (err) {
     console.error('[Agents API Error]:', err && err.message ? err.message : err);
     return res.json({ ok: true, agents: [] });
+  }
+});
+
+// Listar atribuições globais da plataforma (DEVE vir antes de /api/agents/:id)
+app.get('/api/agents/assignments', async (req, res) => {
+  const authHeader = req.headers.authorization;
+  const token = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
+  const scopedSupabase = getScopedSupabaseClient(token);
+
+  let currentUserId = null;
+  if (token) {
+    try {
+      const { data: userData } = await scopedSupabase.auth.getUser(token);
+      if (userData?.user) currentUserId = userData.user.id;
+    } catch {}
+  }
+
+  if (!currentUserId) {
+    return res.status(401).json({ error: 'Sessão inválida ou não autenticada.' });
+  }
+
+  const supabaseAdmin = getAdminSupabaseClient();
+  const clientToUse = supabaseAdmin || scopedSupabase;
+  const isActive = await checkIsActiveUser(currentUserId, clientToUse);
+  if (!isActive) {
+    return res.status(403).json({ error: 'Conta de usuário inativa.' });
+  }
+
+  try {
+    const assignments = await getGlobalAssignments(clientToUse);
+    return res.json({ ok: true, assignments });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err?.message || 'Falha ao consultar atribuições.' });
+  }
+});
+
+// Atribuir / Desatribuir agente global (EXCLUSIVO ADMINISTRADORES ATIVOS)
+app.post('/api/agents/assignments', async (req, res) => {
+  const authHeader = req.headers.authorization;
+  const token = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
+  const scopedSupabase = getScopedSupabaseClient(token);
+
+  let currentUserId = null;
+  if (token) {
+    try {
+      const { data: userData } = await scopedSupabase.auth.getUser(token);
+      if (userData?.user) currentUserId = userData.user.id;
+    } catch {}
+  }
+
+  if (!currentUserId) {
+    return res.status(401).json({ error: 'Sessão inválida ou não autenticada.' });
+  }
+
+  const supabaseAdmin = getAdminSupabaseClient();
+  const clientToUse = supabaseAdmin || scopedSupabase;
+  const isAdmin = await checkIsActiveAdmin(currentUserId, clientToUse);
+  if (!isAdmin) {
+    return res.status(403).json({
+      ok: false,
+      error: 'forbidden',
+      message: 'Acesso negado: apenas administradores ativos podem gerenciar atribuições globais.',
+    });
+  }
+
+  const { action, agentId, target, categoryKey, categoryLabel } = req.body || {};
+
+  try {
+    if (action === 'delete' || action === 'remove') {
+      const removed = await removeGlobalAssignment(target, categoryKey, currentUserId, clientToUse);
+      return res.json({ ok: true, success: removed });
+    }
+
+    if (agentId && clientToUse) {
+      const targetAgent = await getGlobalAgentById(String(agentId), clientToUse);
+      if (!targetAgent) {
+        return res.status(404).json({ ok: false, error: 'agent_not_found', message: 'Agente não localizado.' });
+      }
+    }
+
+    const savedAssignment = await saveGlobalAssignment(
+      { agentId, target, categoryKey, categoryLabel },
+      currentUserId,
+      clientToUse
+    );
+    return res.json({ ok: true, success: true, assignment: savedAssignment });
+  } catch (err) {
+    return res.status(400).json({ ok: false, error: err?.message || 'Erro ao processar atribuição.' });
   }
 });
 
@@ -3749,6 +4501,45 @@ app.get('/api/agents/:id', async (req, res) => {
   }
 });
 
+// Histórico de auditoria das alterações de privacidade de dados do agente (EXCLUSIVO ADMINISTRADORES ATIVOS)
+app.get('/api/agents/:id/privacy-audit', async (req, res) => {
+  const { id } = req.params;
+  const authHeader = req.headers.authorization;
+  const token = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
+  const scopedSupabase = getScopedSupabaseClient(token);
+
+  let currentUserId = null;
+  if (token) {
+    try {
+      const { data: userData } = await scopedSupabase.auth.getUser(token);
+      if (userData?.user) currentUserId = userData.user.id;
+    } catch {}
+  }
+
+  if (!currentUserId) {
+    return res.status(401).json({ ok: false, error: 'Sessão inválida ou não autenticada.' });
+  }
+
+  const supabaseAdmin = getAdminSupabaseClient();
+  const isAdmin = await checkIsActiveAdmin(currentUserId, supabaseAdmin);
+  if (!isAdmin) {
+    return res.status(403).json({
+      ok: false,
+      error: 'forbidden',
+      message: 'Acesso negado: apenas administradores ativos podem consultar o histórico de privacidade dos agentes.',
+    });
+  }
+
+  try {
+    const audit = await getAgentPrivacyAuditLog(id, supabaseAdmin);
+    return res.json({ ok: true, audit });
+  } catch (err) {
+    const msg = String(err?.message || 'Erro ao consultar auditoria de privacidade.');
+    const status = msg.toLowerCase().includes('indisponível') ? 503 : 500;
+    return res.status(status).json({ ok: false, error: msg });
+  }
+});
+
 // Cadastrar / Atualizar agente global (EXCLUSIVO ADMINISTRADORES ATIVOS)
 app.post('/api/agents', async (req, res) => {
   const authHeader = req.headers.authorization;
@@ -3777,7 +4568,21 @@ app.post('/api/agents', async (req, res) => {
     });
   }
 
-  const { id, name, role, prompt, brainProfile, modelId, avatarUrl, avatarId, slotNumber, capabilities } = req.body || {};
+  const {
+    id,
+    name,
+    role,
+    prompt,
+    brainProfile,
+    modelId,
+    avatarUrl,
+    avatarId,
+    slotNumber,
+    capabilities,
+    dataPrivacyPolicy,
+    dataPrivacyAcknowledged,
+    dataPrivacyChangeReason,
+  } = req.body || {};
 
   if (!name || !role) {
     return res.status(400).json({ error: 'Campos nome e função são obrigatórios.' });
@@ -3805,6 +4610,9 @@ app.post('/api/agents', async (req, res) => {
         avatarId,
         slotNumber,
         capabilities,
+        dataPrivacyPolicy,
+        dataPrivacyAcknowledged,
+        dataPrivacyChangeReason,
       },
       currentUserId,
       supabaseAdmin
@@ -3812,7 +4620,15 @@ app.post('/api/agents', async (req, res) => {
 
     return res.json({ ok: true, success: true, agent: savedAgent });
   } catch (err) {
-    return res.status(400).json({ error: err?.message || 'Erro ao salvar agente.' });
+    const msg = String(err?.message || 'Erro ao salvar agente.');
+    const isPrivacyOrAuthGate =
+      msg.includes('Aguardando configuração de privacidade') ||
+      msg.includes('Confirmação explícita de administrador') ||
+      msg.includes('Acesso negado');
+    const isServiceUnavailable =
+      msg.toLowerCase().includes('indisponível') ||
+      msg.includes('Migração SQL de privacidade');
+    return res.status(isPrivacyOrAuthGate ? 403 : isServiceUnavailable ? 503 : 400).json({ ok: false, error: msg });
   }
 });
 
@@ -3846,85 +4662,12 @@ app.delete('/api/agents/:id', async (req, res) => {
   }
 
   try {
-    const deleted = await deleteGlobalAgent(id, currentUserId, supabaseAdmin);
+    const deleted = await deleteGlobalAgent(id, currentUserId, supabaseAdmin, scopedSupabase);
     return res.json({ ok: true, success: deleted });
   } catch (err) {
-    return res.status(400).json({ ok: false, error: err?.message || 'Erro ao excluir agente.' });
-  }
-});
-
-// Listar atribuições globais da plataforma
-app.get('/api/agents/assignments', async (req, res) => {
-  const authHeader = req.headers.authorization;
-  const token = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
-  const scopedSupabase = getScopedSupabaseClient(token);
-
-  let currentUserId = null;
-  if (token) {
-    try {
-      const { data: userData } = await scopedSupabase.auth.getUser(token);
-      if (userData?.user) currentUserId = userData.user.id;
-    } catch {}
-  }
-
-  if (!currentUserId) {
-    return res.status(401).json({ error: 'Sessão inválida ou não autenticada.' });
-  }
-
-  const supabaseAdmin = getAdminSupabaseClient();
-  const isActive = await checkIsActiveUser(currentUserId, supabaseAdmin);
-  if (!isActive) {
-    return res.status(403).json({ error: 'Conta de usuário inativa.' });
-  }
-
-  const assignments = await getGlobalAssignments(supabaseAdmin);
-  return res.json({ ok: true, assignments });
-});
-
-// Atribuir / Desatribuir agente global (EXCLUSIVO ADMINISTRADORES ATIVOS)
-app.post('/api/agents/assignments', async (req, res) => {
-  const authHeader = req.headers.authorization;
-  const token = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
-  const scopedSupabase = getScopedSupabaseClient(token);
-
-  let currentUserId = null;
-  if (token) {
-    try {
-      const { data: userData } = await scopedSupabase.auth.getUser(token);
-      if (userData?.user) currentUserId = userData.user.id;
-    } catch {}
-  }
-
-  if (!currentUserId) {
-    return res.status(401).json({ error: 'Sessão inválida ou não autenticada.' });
-  }
-
-  const supabaseAdmin = getAdminSupabaseClient();
-  const isAdmin = await checkIsActiveAdmin(currentUserId, supabaseAdmin);
-  if (!isAdmin) {
-    return res.status(403).json({
-      ok: false,
-      error: 'forbidden',
-      message: 'Acesso negado: apenas administradores ativos podem gerenciar atribuições globais.',
-    });
-  }
-
-  const { action, agentId, target, categoryKey, categoryLabel } = req.body || {};
-
-  try {
-    if (action === 'delete' || action === 'remove') {
-      const removed = await removeGlobalAssignment(target, categoryKey, currentUserId, supabaseAdmin);
-      return res.json({ ok: true, success: removed });
-    }
-
-    const savedAssignment = await saveGlobalAssignment(
-      { agentId, target, categoryKey, categoryLabel },
-      currentUserId,
-      supabaseAdmin
-    );
-    return res.json({ ok: true, success: true, assignment: savedAssignment });
-  } catch (err) {
-    return res.status(400).json({ ok: false, error: err?.message || 'Erro ao processar atribuição.' });
+    const msg = String(err?.message || 'Erro ao excluir agente.');
+    const status = msg.includes('Acesso negado') ? 403 : msg.toLowerCase().includes('indisponível') ? 503 : 400;
+    return res.status(status).json({ ok: false, error: msg });
   }
 });
 
@@ -3945,7 +4688,14 @@ async function handleAgentChat(req, res) {
     } catch {}
   }
 
-  const { messages, client_context, snapshot, agentId: bodyAgentId, agent: bodyAgent } = req.body || {};
+  const {
+    messages,
+    client_context,
+    snapshot,
+    agentId: bodyAgentId,
+    agent: bodyAgent,
+    openrouter_model_override: bodyOpenRouterOverride,
+  } = req.body || {};
 
   if (!Array.isArray(messages) || messages.length === 0) {
     return res.status(400).json({
@@ -3958,9 +4708,46 @@ async function handleAgentChat(req, res) {
   }
 
   const supabaseAdmin = getAdminSupabaseClient();
+  const authReadClient = supabaseAdmin || scopedSupabase;
+
+  let userProfile = null;
+  let userPermissions = null;
+  if (currentUserId && authReadClient) {
+    const { data: p, error: pErr } = await authReadClient
+      .from('profiles')
+      .select('id, role, is_active, deleted_at')
+      .eq('id', currentUserId)
+      .maybeSingle();
+    if (pErr) {
+      return res.status(500).json({
+        ok: false,
+        success: false,
+        request_id: requestId,
+        error_type: 'database_error',
+        message: `Falha ao validar perfil do usuário: ${pErr.message}`,
+      });
+    }
+    userProfile = p;
+
+    const { data: up, error: upErr } = await authReadClient
+      .from('user_permissions')
+      .select('*')
+      .eq('user_id', currentUserId)
+      .maybeSingle();
+    if (upErr && upErr.code !== '42P01' && !String(upErr.message || '').includes('does not exist')) {
+      return res.status(500).json({
+        ok: false,
+        success: false,
+        request_id: requestId,
+        error_type: 'database_error',
+        message: `Falha ao consultar permissões do usuário: ${upErr.message}`,
+      });
+    }
+    userPermissions = up;
+  }
 
   if (currentUserId) {
-    const isActive = await checkIsActiveUser(currentUserId, supabaseAdmin);
+    const isActive = userProfile ? (userProfile.is_active === true && !userProfile.deleted_at) : await checkIsActiveUser(currentUserId, authReadClient);
     if (!isActive) {
       return res.status(403).json({
         ok: false,
@@ -3972,45 +4759,267 @@ async function handleAgentChat(req, res) {
     }
   }
 
+  const userRoleNorm = String(userProfile?.role || '').toLowerCase().trim();
+  const isUserAdmin = userRoleNorm === 'admin' || userRoleNorm === 'administrador';
+  const isAuditoriaChatMode = client_context?.mode === 'auditoria';
   const targetAgentId = bodyAgentId || bodyAgent?.id;
   let activeAgent = null;
+  let verifiedAuditoriaContext = null;
 
-  if (targetAgentId) {
-    const recoveredAgent = await getGlobalAgentById(targetAgentId, supabaseAdmin);
-    if (recoveredAgent) {
-      activeAgent = recoveredAgent;
+  if (isAuditoriaChatMode) {
+    if (!currentUserId) {
+      return res.status(401).json({
+        ok: false,
+        success: false,
+        request_id: requestId,
+        error_type: 'unauthorized',
+        message: 'Sessão inválida ou não autenticada para acessar o chat da Auditoria.',
+      });
+    }
+
+    const hasAuditoriaPerm =
+      isUserAdmin ||
+      Boolean(userPermissions?.can_access_auditoria || userPermissions?.can_manage_auditoria);
+    if (!hasAuditoriaPerm) {
+      return res.status(403).json({
+        ok: false,
+        success: false,
+        request_id: requestId,
+        error_type: 'permission_denied',
+        message: 'Acesso negado: seu usuário não possui permissão para acessar o módulo de Auditoria.',
+      });
+    }
+
+    const requestedCondoId = String(client_context?.condoId || '').trim();
+    const requestedCategory = String(client_context?.category || '').trim();
+    if (!requestedCondoId || !requestedCategory) {
+      return res.status(400).json({
+        ok: false,
+        success: false,
+        request_id: requestId,
+        error_type: 'invalid_payload',
+        message: 'Os campos condoId e category são obrigatórios no contexto da Auditoria.',
+      });
+    }
+
+    if (!authReadClient) {
+      return res.status(500).json({
+        ok: false,
+        success: false,
+        request_id: requestId,
+        error_type: 'service_unavailable',
+        message: 'Banco de dados indisponível para validar o condomínio na Auditoria.',
+      });
+    }
+
+    const { data: leadRow, error: leadErr } = await authReadClient
+      .from('leads')
+      .select('id, name, responsible_user_id')
+      .eq('id', requestedCondoId)
+      .maybeSingle();
+    if (leadErr) {
+      return res.status(500).json({
+        ok: false,
+        success: false,
+        request_id: requestId,
+        error_type: 'database_error',
+        message: `Falha ao validar condomínio no CRM: ${leadErr.message}`,
+      });
+    }
+    const condoRow = leadRow;
+
+    if (!condoRow) {
+      return res.status(404).json({
+        ok: false,
+        success: false,
+        request_id: requestId,
+        error_type: 'condo_not_found',
+        message: 'Condomínio não encontrado para o contexto da Auditoria.',
+      });
+    }
+
+    if (!isUserAdmin && 'responsible_user_id' in condoRow && condoRow.responsible_user_id !== currentUserId) {
+      return res.status(403).json({
+        ok: false,
+        success: false,
+        request_id: requestId,
+        error_type: 'forbidden',
+        message: 'Acesso negado: você não tem permissão para consultar a auditoria deste condomínio.',
+      });
+    }
+
+    const allAssignments = await getGlobalAssignments(authReadClient);
+    const categoryAssignment = allAssignments.find(
+      (a) => a.target === 'auditoria' && categoriesMatch(a.categoryKey, requestedCategory)
+    );
+
+    if (!categoryAssignment || !categoryAssignment.agentId) {
+      return res.status(200).json({
+        ok: false,
+        success: false,
+        request_id: requestId,
+        error_type: 'auditoria_agent_not_assigned',
+        text: '⚠️ Nenhum agente foi atribuído a esta etapa da Auditoria. Um administrador precisa selecionar e salvar um agente para esta categoria.',
+        message: '⚠️ Nenhum agente foi atribuído a esta etapa da Auditoria. Um administrador precisa selecionar e salvar um agente para esta categoria.',
+      });
+    }
+
+    if (targetAgentId && String(targetAgentId) !== String(categoryAssignment.agentId)) {
+      return res.status(403).json({
+        ok: false,
+        success: false,
+        request_id: requestId,
+        error_type: 'agent_assignment_mismatch',
+        message: 'O agente informado não corresponde ao agente oficialmente atribuído a esta categoria da Auditoria.',
+      });
+    }
+
+    const resolvedAuditAgent = await getGlobalAgentById(categoryAssignment.agentId, authReadClient);
+    if (!resolvedAuditAgent) {
+      return res.status(404).json({
+        ok: false,
+        success: false,
+        request_id: requestId,
+        error_type: 'agent_not_found',
+        text: '⚠️ O agente atribuído a esta etapa não foi encontrado na base de dados.',
+        message: '⚠️ O agente atribuído a esta etapa não foi encontrado na base de dados.',
+      });
+    }
+    activeAgent = resolvedAuditAgent;
+
+    let verifiedAuditDocs = [];
+    let auditoriaSummaryState = 'no_documents';
+    if (authReadClient) {
+      const { data: rawDocs, error: rawDocsErr } = await authReadClient
+        .from('auditoria_documentos')
+        .select('id, condo_id, category, drive_file_id, drive_file_name')
+        .eq('condo_id', condoRow.id);
+      if (rawDocsErr) {
+        return res.status(500).json({
+          ok: false,
+          success: false,
+          request_id: requestId,
+          error_type: 'database_error',
+          message: `Falha ao consultar documentos vinculados na Auditoria: ${rawDocsErr.message}`,
+        });
+      }
+      const categoryDocs = (Array.isArray(rawDocs) ? rawDocs : []).filter((d) =>
+        categoriesMatch(d.category, requestedCategory)
+      );
+
+      const { data: rawStatuses, error: statusErr } = await authReadClient
+        .from('auditoria_documentos_status')
+        .select('document_id, drive_file_id, category, indexing_status, total_pages, total_chunks, last_error')
+        .eq('condo_id', condoRow.id);
+      if (statusErr && statusErr.code !== '42P01' && !String(statusErr.message || '').includes('does not exist')) {
+        return res.status(500).json({
+          ok: false,
+          success: false,
+          request_id: requestId,
+          error_type: 'database_error',
+          message: `Falha ao consultar status de indexação dos documentos: ${statusErr.message}`,
+        });
+      }
+      const statusByDriveId = new Map();
+      for (const st of Array.isArray(rawStatuses) ? rawStatuses : []) {
+        if (st?.drive_file_id) statusByDriveId.set(String(st.drive_file_id), st);
+      }
+
+      verifiedAuditDocs = categoryDocs.map((d) => {
+        const st = statusByDriveId.get(String(d.drive_file_id));
+        return {
+          id: d.id,
+          drive_file_id: d.drive_file_id,
+          drive_file_name: d.drive_file_name,
+          category: d.category,
+          indexing_status: st?.indexing_status || 'pending',
+          total_pages: st?.total_pages ?? null,
+          total_chunks: st?.total_chunks ?? null,
+          last_error: st?.last_error ?? null,
+        };
+      });
+
+      if (verifiedAuditDocs.length === 0) {
+        auditoriaSummaryState = 'no_documents';
+      } else {
+        const indexedCount = verifiedAuditDocs.filter((d) => d.indexing_status === 'indexed').length;
+        if (indexedCount === verifiedAuditDocs.length) {
+          auditoriaSummaryState = 'all_indexed';
+        } else if (indexedCount > 0) {
+          auditoriaSummaryState = 'partially_indexed';
+        } else {
+          auditoriaSummaryState = 'pending_or_unindexed';
+        }
+      }
+    }
+
+    verifiedAuditoriaContext = {
+      mode: 'auditoria',
+      verifiedByServer: true,
+      requestId,
+      condoId: condoRow.id,
+      condoName: condoRow.name,
+      category: requestedCategory,
+      categoryLabel: categoryAssignment.categoryLabel || client_context?.stage || requestedCategory,
+      stage: client_context?.stage || requestedCategory,
+      auditoriaSummaryState,
+      documents: verifiedAuditDocs,
+    };
+  } else {
+    if (targetAgentId) {
+      const recoveredAgent = await getGlobalAgentById(targetAgentId, authReadClient);
+      if (recoveredAgent) {
+        activeAgent = recoveredAgent;
+      }
+    }
+
+    if (!activeAgent && bodyAgent && bodyAgent.name && bodyAgent.role) {
+      activeAgent = {
+        id: bodyAgent.id || `ag_${Date.now()}`,
+        name: bodyAgent.name,
+        role: bodyAgent.role,
+        prompt: bodyAgent.prompt || '',
+        brainProfile: bodyAgent.brainProfile || 'balanced',
+        modelId: bodyAgent.modelId || '',
+        dataPrivacyPolicy: 'max_privacy',
+        dataPrivacyAcknowledged: false,
+      };
+    }
+
+    if (!activeAgent) {
+      activeAgent = {
+        id: 'default',
+        name: 'Agente Triverus',
+        role: 'Assistente Virtual',
+        prompt: '',
+        brainProfile: 'balanced',
+        modelId: '',
+        dataPrivacyPolicy: 'max_privacy',
+        dataPrivacyAcknowledged: false,
+      };
     }
   }
 
-  if (!activeAgent && bodyAgent && bodyAgent.name && bodyAgent.role) {
-    activeAgent = {
-      id: bodyAgent.id || `ag_${Date.now()}`,
-      name: bodyAgent.name,
-      role: bodyAgent.role,
-      prompt: bodyAgent.prompt || '',
-      brainProfile: bodyAgent.brainProfile || 'balanced',
-      modelId: bodyAgent.modelId || '',
-    };
-  }
-
-  if (!activeAgent) {
-    activeAgent = {
-      id: 'default',
-      name: 'Agente Triverus',
-      role: 'Especialista em Gestão e Auditoria',
-      prompt: '',
-      brainProfile: 'balanced',
-      modelId: '',
-    };
-  }
+  const agentPrivacyPolicy = normalizeDataPrivacyPolicy(activeAgent.dataPrivacyPolicy);
+  const agentPrivacyAcknowledged =
+    agentPrivacyPolicy === 'safety_retention' && activeAgent.dataPrivacyAcknowledged === true;
+  activeAgent.dataPrivacyPolicy = agentPrivacyPolicy;
+  activeAgent.dataPrivacyAcknowledged = agentPrivacyAcknowledged;
 
   // Consulta autoritativa das capacidades persistidas pelo agent_id (nunca confia em flags enviadas pelo frontend)
   if (activeAgent?.id) {
-    activeAgent.capabilities = await getAgentCapabilities(activeAgent.id, supabaseAdmin);
+    activeAgent.capabilities = await getAgentCapabilities(activeAgent.id, authReadClient);
   }
 
+  const adminOpenRouterOverride =
+    isUserAdmin && typeof bodyOpenRouterOverride === 'string' && bodyOpenRouterOverride.trim()
+      ? bodyOpenRouterOverride.trim()
+      : undefined;
+
+  const effectiveModelId = (adminOpenRouterOverride || activeAgent.modelId || '').trim();
+
   // Validação estrita do modelo configurado (sem substituição silenciosa)
-  if (!activeAgent.modelId || !String(activeAgent.modelId).trim()) {
+  if (!effectiveModelId) {
     return res.status(200).json({
       ok: false,
       success: false,
@@ -4026,15 +5035,44 @@ async function handleAgentChat(req, res) {
     });
   }
 
-  const modelValidation = resolveModelInfo(activeAgent.modelId);
+  await ensureOpenRouterCatalogLoaded();
+
+  const modelValidation = resolveModelInfo(effectiveModelId);
   if (!modelValidation.isValid) {
     return res.status(200).json({
       ok: false,
       success: false,
       request_id: requestId,
       error_type: 'unsupported_model',
-      text: `⚠️ O modelo de inteligência **${activeAgent.modelId}** configurado para o agente **${activeAgent.name}** não é compatível com o catálogo do motor. Um administrador precisa selecionar um modelo válido.`,
-      message: `⚠️ O modelo de inteligência **${activeAgent.modelId}** configurado para o agente **${activeAgent.name}** não é compatível com o catálogo do motor. Um administrador precisa selecionar um modelo válido.`,
+      text: `⚠️ O modelo de inteligência **${effectiveModelId}** configurado para o agente **${activeAgent.name}** não é compatível com o catálogo ativo da OpenRouter. Um administrador precisa selecionar um modelo válido.`,
+      message: `⚠️ O modelo de inteligência **${effectiveModelId}** configurado para o agente **${activeAgent.name}** não é compatível com o catálogo ativo da OpenRouter. Um administrador precisa selecionar um modelo válido.`,
+      agent: {
+        id: activeAgent.id,
+        name: activeAgent.name,
+        role: activeAgent.role,
+      },
+    });
+  }
+
+  const capCheck = checkModelCapabilityForAgent(effectiveModelId, activeAgent.capabilities || {}, {
+    dataPrivacyPolicy: agentPrivacyPolicy,
+    dataPrivacyAcknowledged: agentPrivacyAcknowledged,
+  });
+  if (!capCheck.isCompatible) {
+    const reasonText = String(capCheck.reason || '');
+    const isPrivacyBlock =
+      reasonText.includes('Aguardando configuração') ||
+      reasonText.includes('Confirmação explícita') ||
+      reasonText.includes('Privacidade Máxima') ||
+      reasonText.includes('retenção temporária') ||
+      reasonText.includes('treinamento');
+    return res.status(200).json({
+      ok: false,
+      success: false,
+      request_id: requestId,
+      error_type: isPrivacyBlock ? 'privacy_policy_blocked' : 'model_capability_incompatible',
+      text: `⚠️ Incompatibilidade de modelo para o agente **${activeAgent.name}**: ${capCheck.reason}`,
+      message: `⚠️ Incompatibilidade de modelo para o agente **${activeAgent.name}**: ${capCheck.reason}`,
       agent: {
         id: activeAgent.id,
         name: activeAgent.name,
@@ -4049,26 +5087,65 @@ async function handleAgentChat(req, res) {
   }));
 
   try {
+    console.log('[AgentChat Trace Start]', JSON.stringify({
+      requestId,
+      agentId: activeAgent.id,
+      modelId: effectiveModelId,
+      capabilities: activeAgent.capabilities || {},
+      hasSupabaseAdmin: Boolean(supabaseAdmin),
+      hasScopedSupabase: Boolean(scopedSupabase),
+      hasAuthToken: Boolean(token),
+    }));
+
     const executionRes = await executeAgentChat({
       agent: activeAgent,
       messages: formattedMessages,
-      clientContext: client_context,
-      snapshot,
+      clientContext: verifiedAuditoriaContext || { ...(client_context || {}), requestId },
+      snapshot: activeAgent.capabilities?.crm ? snapshot : undefined,
+      openrouterModelOverride: adminOpenRouterOverride,
       toolContext: {
         userId: currentUserId || 'anonymous',
+        userToken: token,
+        isAdmin: isUserAdmin,
+        isActive: userProfile?.is_active === true && !userProfile?.deleted_at,
+        userRole: userProfile?.role || 'user',
+        userPermissions: userPermissions || {},
+        scopedSupabase,
         supabaseAdmin,
+        ...(verifiedAuditoriaContext && activeAgent.capabilities?.auditoria
+          ? {
+              scopedCondoId: verifiedAuditoriaContext.condoId,
+              scopedCategory: verifiedAuditoriaContext.category,
+            }
+          : {}),
       },
     });
 
+    console.log('[AgentChat Trace End]', JSON.stringify({
+      requestId,
+      ok: executionRes.ok,
+      ...(executionRes.ok ? {} : { error: executionRes.error || 'agent_execution_error' }),
+      modelUsed: executionRes.modelUsed,
+      toolsExecuted: executionRes.toolsExecuted || [],
+      executionTrace: executionRes.executionTrace || null,
+    }));
+
     return res.status(200).json({
-      ok: true,
-      success: true,
+      ok: executionRes.ok,
+      success: executionRes.ok,
       request_id: requestId,
+      error_type: executionRes.ok ? undefined : (executionRes.error || 'agent_execution_error'),
       text: executionRes.text,
       message: executionRes.text,
       results: executionRes.results || [],
+      model_requested: executionRes.modelRequested || effectiveModelId,
       model_used: executionRes.modelUsed,
       provider_used: executionRes.providerUsed,
+      upstream_provider: executionRes.openrouterUpstreamProvider || null,
+      usage: executionRes.usage || null,
+      privacy_enforced: executionRes.privacyEnforced || null,
+      tools_executed: executionRes.toolsExecuted || [],
+      execution_trace: executionRes.executionTrace || null,
       brain_profile: executionRes.brainProfileUsed,
       agent: {
         id: activeAgent.id,
@@ -4126,6 +5203,10 @@ app.use((req, res, next) => {
   next();
 });
 
-app.listen(PORT, '0.0.0.0', () => {
-  console.log(`Triverus Production Server running on port ${PORT}`);
-});
+export { app, handleAgentChat };
+
+if (process.env.TRIVERUS_DISABLE_LISTEN !== '1') {
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Triverus Production Server running on port ${PORT}`);
+  });
+}

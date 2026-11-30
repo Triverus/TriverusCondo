@@ -9,11 +9,21 @@ import {
   RefreshCw,
   MessageSquare,
   FileCheck2,
+  ShieldCheck,
+  ShieldAlert,
+  Lock,
 } from 'lucide-react';
 import {
+  AgentDataPrivacyPolicy,
   AgentSlotData,
-  AVAILABLE_MODELS,
   AVAILABLE_OWL_AVATARS,
+  MAX_PRIVACY_LABEL,
+  MAX_PRIVACY_SUBTITLE,
+  OpenRouterPrivacyCapabilities,
+  SAFETY_RETENTION_CONFIRMATION_TEXT,
+  SAFETY_RETENTION_LABEL,
+  SAFETY_RETENTION_SUBTITLE,
+  SAFETY_RETENTION_UNAVAILABLE_TEXT,
 } from '../../types/agentBuilder';
 import {
   getAssignmentsForAgent,
@@ -21,6 +31,7 @@ import {
   type AgentAssignment,
 } from '../../lib/agentStore';
 import { AgentAvatar } from '../ui/AgentAvatar';
+import { InfoTooltip } from '../ui/InfoTooltip';
 
 interface AgentCenterCircuitProps {
   currentSlot: AgentSlotData;
@@ -30,6 +41,11 @@ interface AgentCenterCircuitProps {
   onOpenPromptModal: () => void;
   onOpenBrainModal: () => void;
   onOpenModelModal: () => void;
+  privacyCapabilities?: OpenRouterPrivacyCapabilities | null;
+  onChangeDataPrivacy?: (
+    policy: AgentDataPrivacyPolicy,
+    acknowledged: boolean
+  ) => Promise<{ ok: boolean; error?: string }> | void;
   speechBubbleText?: string | null;
   isAdmin?: boolean;
   isAvatarChanging?: boolean;
@@ -50,6 +66,8 @@ export const AgentCenterCircuit: React.FC<AgentCenterCircuitProps> = ({
   onOpenPromptModal,
   onOpenBrainModal,
   onOpenModelModal,
+  privacyCapabilities = null,
+  onChangeDataPrivacy,
   speechBubbleText = null,
   isAdmin = true,
   isAvatarChanging = false,
@@ -69,6 +87,19 @@ export const AgentCenterCircuit: React.FC<AgentCenterCircuitProps> = ({
   const [circuitCurves, setCircuitCurves] = useState<CircuitCurve[]>([]);
   const [svgDimensions, setSvgDimensions] = useState({ width: 800, height: 620 });
   const [assignments, setAssignments] = useState<AgentAssignment[]>([]);
+  const [pendingSafetySelection, setPendingSafetySelection] = useState(false);
+  const [safetyCheckboxChecked, setSafetyCheckboxChecked] = useState(false);
+  const [isSavingPrivacy, setIsSavingPrivacy] = useState(false);
+
+  const savedPolicy: AgentDataPrivacyPolicy =
+    currentSlot.dataPrivacyPolicy === 'safety_retention' ? 'safety_retention' : 'max_privacy';
+  const savedAcknowledged = savedPolicy === 'safety_retention' && currentSlot.dataPrivacyAcknowledged === true;
+  const safetyRetentionValidated = Boolean(privacyCapabilities?.safetyRetentionValidated);
+
+  useEffect(() => {
+    setPendingSafetySelection(savedPolicy === 'safety_retention');
+    setSafetyCheckboxChecked(savedAcknowledged);
+  }, [currentSlot.id, savedPolicy, savedAcknowledged]);
 
   // Check completion states
   const hasAvatar = Boolean(currentSlot.avatarUrl);
@@ -169,19 +200,10 @@ export const AgentCenterCircuit: React.FC<AgentCenterCircuitProps> = ({
     };
   }, [currentSlot.id]);
 
-  // Selected model display name
+  // Selected canonical OpenRouter model display name
   const formatModelDisplayName = (modelId?: string) => {
     if (!modelId) return '';
-    const norm = modelId.toLowerCase();
-    if (norm === 'gemini-1.5-pro') return 'Gemini 1.5 Pro';
-    if (norm === 'gemini-1.5-flash') return 'Gemini 1.5 Flash';
-    if (norm === 'gemini-2.0-flash') return 'Gemini 2.0 Flash';
-    if (norm === 'gemini-2.5-pro' || norm === 'gemini-4-argon') return 'Gemini 2.5 Pro';
-    if (norm === 'gemini-3.8-flash') return 'Gemini 3.8 Flash';
-    if (norm === 'gpt-4o') return 'GPT-4o';
-    if (norm === 'gpt-4o-mini') return 'GPT-4o Mini';
-    if (norm === 'o3-mini') return 'o3-mini';
-    return modelId;
+    return modelId.trim();
   };
   const modelDisplayName = formatModelDisplayName(currentSlot.modelId);
 
@@ -356,6 +378,16 @@ export const AgentCenterCircuit: React.FC<AgentCenterCircuitProps> = ({
                 </span>
               </div>
             )}
+
+            <div className="inline-flex items-center gap-2 text-[11px] text-slate-300 pt-0.5 max-w-full">
+              <ShieldCheck className={`w-3.5 h-3.5 shrink-0 ${savedPolicy === 'safety_retention' ? 'text-amber-400' : 'text-emerald-400'}`} />
+              <span className="truncate">
+                Privacidade:{' '}
+                <span className="font-medium text-white">
+                  {savedPolicy === 'safety_retention' ? SAFETY_RETENTION_LABEL : MAX_PRIVACY_LABEL}
+                </span>
+              </span>
+            </div>
 
             {!isNameDone && !isRoleDone && !isPromptDone && !isBrainDone && !isModelDone && (
               <div className="w-full rounded-xl border border-dashed border-slate-800/80 bg-slate-900/20 p-3 text-left">
@@ -627,6 +659,159 @@ export const AgentCenterCircuit: React.FC<AgentCenterCircuitProps> = ({
               </div>
             );
           })}
+        </div>
+      </div>
+
+      {/* CONTROLE DE PRIVACIDADE DOS DADOS DO AGENTE (EXCLUSIVAMENTE 2 OPÇÕES, SEM TREINAMENTO) */}
+      <div className="relative z-20 w-full max-w-4xl mx-auto mt-3 pt-4 border-t border-slate-800/80">
+        <div className="flex items-center justify-between gap-3 flex-wrap mb-3">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+            <h4 className="text-xs sm:text-sm font-semibold text-white tracking-wide">
+              Privacidade dos dados
+            </h4>
+            <InfoTooltip
+              title="Privacidade dos dados do agente"
+              content="Controla como o provedor de IA trata os dados enviados por este agente. Nenhuma opção da Triverus autoriza o treinamento de modelos com informações de condomínios."
+              secondaryText="Por padrão, todos os agentes operam em Privacidade máxima (Zero Data Retention)."
+              theme="dark"
+            />
+          </div>
+          {!isAdmin && (
+            <span className="inline-flex items-center gap-1.5 text-[11px] text-slate-400">
+              <Lock className="w-3 h-3 text-slate-400 shrink-0" />
+              Somente administradores ativos podem alterar
+            </span>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3" role="radiogroup" aria-label="Privacidade dos dados do agente">
+          {/* Opção A — Privacidade máxima (Padrão) */}
+          <button
+            type="button"
+            role="radio"
+            aria-checked={!pendingSafetySelection}
+            disabled={!isAdmin || isSavingPrivacy}
+            onClick={async () => {
+              if (!isAdmin || isSavingPrivacy) return;
+              setPendingSafetySelection(false);
+              setSafetyCheckboxChecked(false);
+              if (onChangeDataPrivacy) {
+                setIsSavingPrivacy(true);
+                await onChangeDataPrivacy('max_privacy', false);
+                setIsSavingPrivacy(false);
+              }
+            }}
+            className={`w-full text-left p-3.5 rounded-2xl border transition-all flex items-start gap-3 ${
+              !pendingSafetySelection
+                ? 'bg-emerald-950/25 border-emerald-500/60 text-white'
+                : 'bg-[#12131f] border-slate-800 text-slate-300 hover:border-slate-700'
+            } ${!isAdmin || isSavingPrivacy ? 'opacity-75 cursor-not-allowed' : 'cursor-pointer'}`}
+          >
+            <div
+              className={`mt-0.5 w-4 h-4 rounded-full border flex items-center justify-center shrink-0 ${
+                !pendingSafetySelection ? 'border-emerald-400' : 'border-slate-600'
+              }`}
+            >
+              {!pendingSafetySelection && <span className="w-2 h-2 rounded-full bg-emerald-400" />}
+            </div>
+            <div className="min-w-0 flex-1 space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-white">{MAX_PRIVACY_LABEL}</span>
+                <span className="text-[11px] text-emerald-300/90 font-medium shrink-0">Padrão</span>
+              </div>
+              <p className="text-[11px] text-slate-300 leading-relaxed">
+                {MAX_PRIVACY_SUBTITLE}
+              </p>
+            </div>
+          </button>
+
+          {/* Opção B — Permitir retenção de segurança */}
+          <div
+            className={`w-full rounded-2xl border transition-all p-3.5 flex flex-col gap-2.5 ${
+              pendingSafetySelection
+                ? 'bg-amber-950/20 border-amber-500/60 text-white'
+                : 'bg-[#12131f] border-slate-800 text-slate-300'
+            }`}
+          >
+            <div
+              role="radio"
+              tabIndex={!safetyRetentionValidated || !isAdmin || isSavingPrivacy ? -1 : 0}
+              aria-checked={pendingSafetySelection}
+              aria-disabled={!safetyRetentionValidated || !isAdmin || isSavingPrivacy}
+              onClick={() => {
+                if (!safetyRetentionValidated || !isAdmin || isSavingPrivacy) return;
+                setPendingSafetySelection(true);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  if (!safetyRetentionValidated || !isAdmin || isSavingPrivacy) return;
+                  setPendingSafetySelection(true);
+                }
+              }}
+              className={`w-full text-left flex items-start gap-3 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70 rounded-xl ${
+                !safetyRetentionValidated || !isAdmin || isSavingPrivacy
+                  ? 'opacity-65 cursor-not-allowed'
+                  : 'cursor-pointer'
+              }`}
+            >
+              <div
+                className={`mt-0.5 w-4 h-4 rounded-full border flex items-center justify-center shrink-0 ${
+                  pendingSafetySelection ? 'border-amber-400' : 'border-slate-600'
+                }`}
+              >
+                {pendingSafetySelection && <span className="w-2 h-2 rounded-full bg-amber-400" />}
+              </div>
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-white inline-flex items-center gap-1.5">
+                    <span>{SAFETY_RETENTION_LABEL}</span>
+                    <InfoTooltip
+                      title="Sobre a retenção de segurança"
+                      content="Alguns provedores (como o Google Gemini direto) retêm solicitações por período limitado exclusivamente para detecção de abusos e segurança, sem usar dados para treinamento."
+                      secondaryText="Na Triverus, o treinamento de modelos permanece estritamente bloqueado."
+                      theme="dark"
+                    />
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-300 leading-relaxed">
+                  {SAFETY_RETENTION_SUBTITLE}
+                </p>
+                {!safetyRetentionValidated && (
+                  <p className="text-[11px] text-amber-300/95 font-medium flex items-center gap-1.5 pt-1">
+                    <ShieldAlert className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                    <span>{SAFETY_RETENTION_UNAVAILABLE_TEXT}</span>
+                  </p>
+                )}
+              </div>
+            </div>
+
+            {safetyRetentionValidated && pendingSafetySelection && (
+              <div className="pt-2 border-t border-amber-500/25 space-y-2">
+                <label className="flex items-start gap-2.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={safetyCheckboxChecked}
+                    disabled={!isAdmin || isSavingPrivacy}
+                    onChange={async (e) => {
+                      const nextChecked = e.target.checked;
+                      setSafetyCheckboxChecked(nextChecked);
+                      if (nextChecked && isAdmin && onChangeDataPrivacy) {
+                        setIsSavingPrivacy(true);
+                        await onChangeDataPrivacy('safety_retention', true);
+                        setIsSavingPrivacy(false);
+                      }
+                    }}
+                    className="mt-0.5 rounded border-amber-500/60 bg-[#181924] text-amber-500 focus:ring-amber-500/40 cursor-pointer"
+                  />
+                  <span className="text-[11px] text-amber-100 leading-relaxed">
+                    {SAFETY_RETENTION_CONFIRMATION_TEXT}
+                  </span>
+                </label>
+              </div>
+            )}
+          </div>
         </div>
       </div>
     </div>

@@ -5,23 +5,23 @@
     "target": "chat",
     "categoryLabel": "Chat Triverus",
     "assignedBy": "user_admin_super",
-    "assignedAt": "2026-11-11T12:02:16.544Z"
+    "assignedAt": "2026-11-23T12:36:15.027Z"
   },
   {
-    "id": "assign_auditoria_balancete_1794398536632",
+    "id": "assign_auditoria_balancete_1795437375125",
     "agentId": "global_ag_tributario",
     "target": "auditoria",
     "categoryKey": "balancete",
     "categoryLabel": "Balancete Mensal",
     "assignedBy": "user_admin_super",
-    "assignedAt": "2026-11-11T12:02:16.632Z"
+    "assignedAt": "2026-11-23T12:36:15.125Z"
   },
   {
-    "id": "assign_chat_global_ag_sem_modelo_1794398536664",
+    "id": "assign_chat_global_ag_sem_modelo_1795437375154",
     "agentId": "global_ag_sem_modelo",
     "target": "chat",
     "categoryLabel": "Consultor Geral no Chat",
     "assignedBy": "user_admin_super",
-    "assignedAt": "2026-11-11T12:02:16.664Z"
+    "assignedAt": "2026-11-23T12:36:15.154Z"
   }
 ]

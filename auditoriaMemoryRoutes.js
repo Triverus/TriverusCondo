@@ -338,6 +338,7 @@ export function registerAuditoriaMemoryRoutes(app, options) {
         condoName: leadData.name,
         memoryLabel: memoryRecord.label,
         instruction: memoryRecord.instruction || '',
+        supabaseAdmin,
       });
 
       const now = new Date().toISOString();
@@ -397,7 +398,8 @@ export function registerAuditoriaMemoryRoutes(app, options) {
       });
     } catch (err) {
       console.error('[AUDITORIA_MEMORY_EXECUTE_ERROR]', err);
-      return res.status(500).json({ error: 'Erro durante a extração da memória por IA: ' + (err?.message || err) });
+      const status = typeof err?.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 600 ? err.statusCode : 500;
+      return res.status(status).json({ error: 'Erro durante a extração da memória por IA: ' + (err?.message || err) });
     }
   });
 
@@ -464,7 +466,7 @@ export function registerAuditoriaMemoryRoutes(app, options) {
           return Buffer.from(arrayBuffer);
         },
         extractBatch: async (params) => {
-          return executeBatchExtraction(params);
+          return executeBatchExtraction({ ...params, supabaseAdmin });
         },
         saveSuccessResult: async (mem, resItem) => {
           const now = new Date().toISOString();

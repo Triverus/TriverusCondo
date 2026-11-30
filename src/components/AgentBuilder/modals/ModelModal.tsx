@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, Component, type ErrorInfo, type ReactNode } from 'react';
+import React, { useState, useEffect, useMemo, useRef, Component, type ErrorInfo, type ReactNode } from 'react';
 import {
   X,
   Check,
@@ -6,28 +6,84 @@ import {
   AlertTriangle,
   Cpu,
   Search,
-  Sparkles,
   KeyRound,
   Database,
   Coins,
+  ExternalLink,
+  Wallet,
+  ChevronDown,
+  SlidersHorizontal,
+  Building2,
+  ShieldCheck,
+  ShieldAlert,
 } from 'lucide-react';
-import { fetchDynamicModelCatalog, refreshDynamicModelCatalog } from '../../../lib/agentStore';
+import {
+  fetchDynamicModelCatalog,
+  refreshDynamicModelCatalog,
+  fetchOpenRouterAdminUsage,
+  getDefaultPrivacyCapabilities,
+  type OpenRouterAdminUsageResponse,
+} from '../../../lib/agentStore';
+import {
+  DEFAULT_AGENT_DATA_PRIVACY_POLICY,
+  MAX_PRIVACY_LABEL,
+  SAFETY_RETENTION_CONFIRMATION_TEXT,
+  SAFETY_RETENTION_LABEL,
+  SAFETY_RETENTION_UNAVAILABLE_TEXT,
+  type AgentDataPrivacyPolicy,
+  type OpenRouterPrivacyCapabilities,
+} from '../../../types/agentBuilder';
 import { useUserPermissions } from '../../../lib/permissionsContext';
 import { InfoTooltip } from '../../ui/InfoTooltip';
 import { SkeletonModelCard } from '../../ui/Skeleton';
+import { DeveloperLogo } from './DeveloperLogos';
+import {
+  COST_SPEC_TOOLTIPS,
+  evaluateModelCompatibility,
+  filterCatalogModels,
+  getModelPrivacyTier,
+  normalizeDeveloperInfo,
+  resolveLegacyModelForModal,
+} from './modelModalUtils';
+
+export interface CatalogModelPricing {
+  prompt: string | null;
+  completion: string | null;
+  inputPerMillionUsd: number | null;
+  outputPerMillionUsd: number | null;
+}
+
+export interface OpenRouterFreeModelsBreakdown {
+  totalFreeInCatalog: number;
+  eligibleInAccount: number;
+  zdrCompatible: number;
+  zdrAndTools: number;
+  excludedNonZdr: number;
+  excludedNotInAccount: number;
+  excludedNoTools: number;
+  explanation: string;
+}
 
 export interface CatalogModelItem {
   id: string;
-  provider: 'openai' | 'google';
+  provider: 'openrouter';
+  developer: string;
+  developerSlug: string;
   displayName: string;
   description?: string;
   category?: 'recommended' | 'compatible';
-  supportsTools?: boolean | null;
-  supportsThinking?: boolean | null;
-  supportsTemperature?: boolean | null;
+  isFree: boolean;
+  pricing?: CatalogModelPricing;
+  supportsTools?: boolean;
+  supportsThinking?: boolean;
+  supportsTemperature?: boolean;
   supportsVision?: boolean;
+  supportsPdfInput?: boolean;
   supportsPdfReading?: boolean;
   supportsStructuredOutput?: boolean;
+  auditoriaCompatible?: boolean;
+  compatibleForSelection?: boolean;
+  ineligibilityReason?: string | null;
   contextWindow?: number;
   maxFileSizeMb?: number;
   maxOutputTokens?: number;
@@ -38,19 +94,37 @@ export interface CatalogModelItem {
   dateFormatted?: string;
   versionScore?: number;
   versionLabel?: string;
+  zdrCompatible?: boolean | null;
+  zdrToolsSupported?: boolean | null;
+  toolsRestrictedToNonZdr?: boolean;
+  zdrProviders?: string[];
+  strictZdrProviders?: string[];
+  safetyRetentionProviders?: string[];
+  maxPrivacyCompatible?: boolean | null;
+  safetyRetentionOnly?: boolean;
+  safetyRetentionCompatible?: boolean | null;
+  nonTrainingProven?: boolean;
+  privacyTier?: 'max_privacy' | 'safety_retention' | 'incompatible';
+  maxPrivacyToolsSupported?: boolean;
+  safetyRetentionToolsSupported?: boolean;
+  eligibleForAccount?: boolean;
+  supportedParameters?: string[];
+  inputModalities?: string[];
+  outputModalities?: string[];
 }
 
-export interface ProviderCatalogStatus {
-  provider: 'openai' | 'google';
+export interface OpenRouterCatalogStatus {
+  provider: 'openrouter';
   state: 'success' | 'stale_cache' | 'missing_key' | 'rate_limit' | 'network_error' | 'not_checked';
   ok: boolean;
   rawCount: number;
   acceptedCount: number;
-  recommendedCount: number;
-  compatibleCount: number;
-  discardedCount: number;
-  discardReasons?: Record<string, number>;
-  source: 'live_api' | 'cached' | 'not_configured';
+  eligibleCount: number;
+  zdrCount: number;
+  freeCount: number;
+  paidCount: number;
+  freeModelsBreakdown?: OpenRouterFreeModelsBreakdown | null;
+  source: 'live_api' | 'cached_real_api' | 'not_configured';
   lastCheckedAt: string;
   lastSuccessAt?: string;
   message: string;
@@ -61,15 +135,19 @@ interface ModelModalProps {
   isOpen: boolean;
   initialValue?: string;
   capabilities?: Record<string, boolean>;
+  privacyPolicy?: AgentDataPrivacyPolicy;
+  dataPrivacyAcknowledged?: boolean;
+  privacyCapabilities?: OpenRouterPrivacyCapabilities | null;
+  onChangePrivacy?: (
+    policy: AgentDataPrivacyPolicy,
+    acknowledged: boolean
+  ) => Promise<{ ok: boolean; error?: string }> | void;
   onSave: (modelId: string) => void;
   onClose: () => void;
 }
 
-type ProviderFilter = 'all' | 'openai' | 'google';
+type TierFilter = 'all' | 'free' | 'paid';
 
-/**
- * Error Boundary específico para o Catálogo de Modelos.
- */
 interface ErrorBoundaryProps {
   children: ReactNode;
   onClose: () => void;
@@ -105,7 +183,7 @@ export class ModelErrorBoundary extends Component<ErrorBoundaryProps, ErrorBound
     if (this.state.hasError) {
       return (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 backdrop-blur-md animate-in fade-in duration-150 font-['Roboto',sans-serif]"
+          className="fixed inset-0 z-50 dark flex items-center justify-center p-4 bg-black/85 backdrop-blur-md animate-in fade-in duration-150 font-['Roboto',sans-serif]"
           onClick={this.props.onClose}
         >
           <div
@@ -117,10 +195,10 @@ export class ModelErrorBoundary extends Component<ErrorBoundaryProps, ErrorBound
             </div>
             <div className="space-y-1">
               <h3 className="text-base font-bold text-white tracking-wide">
-                Falha ao Renderizar Catálogo de Modelos
+                Falha ao Renderizar Lista de Modelos
               </h3>
               <p className="text-xs text-slate-300 leading-relaxed">
-                Ocorreu uma inconsistência na exibição dos modelos. A plataforma permanece segura e operacional.
+                Ocorreu uma inconsistência ao exibir os modelos. A plataforma permanece segura e operacional.
               </p>
             </div>
             <div className="text-[11px] font-mono text-rose-300 bg-[#1c1d27] p-3 rounded-xl border border-slate-800 text-left overflow-x-auto max-h-28 custom-scrollbar">
@@ -151,44 +229,68 @@ export class ModelErrorBoundary extends Component<ErrorBoundaryProps, ErrorBound
   }
 }
 
-// Logo SVG OpenAI (Official 6-spiral Rosette emblem com gradiente oficial de prestígio)
-const OpenAILogo: React.FC<{ className?: string }> = ({ className = 'w-5 h-5' }) => (
-  <svg className={className} viewBox="0 0 24 24" fill="none">
-    <path
-      d="M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.259 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7466-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1683a.071.071 0 0 1 .038.052v5.5826a4.504 4.504 0 0 1-4.4945 4.4947zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.0201 1.1683a.0757.0757 0 0 1-.071 0l-4.8303-2.7866A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1192 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.407-.6667zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1635a.0804.0804 0 0 1-.038-.0567V6.0742a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.459a.7948.7948 0 0 0-.3927.6813v6.7227zm1.1448-1.7454l2.5484-1.4704 2.5484 1.4704v2.9408l-2.5484 1.4704-2.5484-1.4704z"
-      fill="url(#openai-grad)"
-    />
-    <defs>
-      <linearGradient id="openai-grad" x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse">
-        <stop stopColor="#34d399" />
-        <stop offset="0.5" stopColor="#10b981" />
-        <stop offset="1" stopColor="#059669" />
-      </linearGradient>
-    </defs>
-  </svg>
-);
+function formatCompactPrice(usd: number | null | undefined): string {
+  if (typeof usd !== 'number' || !Number.isFinite(usd)) return 'N/D';
+  if (usd === 0) return '$0';
+  if (usd < 0.01) return `$${usd.toFixed(4)}`;
+  if (usd < 1) return `$${usd.toFixed(2)}`;
+  return `$${usd.toFixed(2)}`;
+}
 
-// Logo SVG Google Gemini (4-point gradient star)
-const GeminiLogo: React.FC<{ className?: string }> = ({ className = 'w-5 h-5' }) => (
-  <svg className={className} viewBox="0 0 24 24" fill="none">
-    <path
-      d="M12 2C12 7.52285 7.52285 12 2 12C7.52285 12 12 16.4772 12 22C12 16.4772 16.4772 12 22 12C16.4772 12 12 7.52285 12 2Z"
-      fill="url(#gemini-grad)"
-    />
-    <defs>
-      <linearGradient id="gemini-grad" x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse">
-        <stop stopColor="#38bdf8" />
-        <stop offset="0.5" stopColor="#818cf8" />
-        <stop offset="1" stopColor="#fb7185" />
-      </linearGradient>
-    </defs>
-  </svg>
-);
+function formatPricePerMillion(usd: number | null | undefined, isFree: boolean): string {
+  if (isFree || usd === 0) return 'Gratuito';
+  if (typeof usd !== 'number' || !Number.isFinite(usd)) return 'Sob consulta';
+  if (usd < 0.01) return `$${usd.toFixed(4)}/1M`;
+  if (usd < 1) return `$${usd.toFixed(3)}/1M`;
+  return `$${usd.toFixed(2)}/1M`;
+}
+
+function formatCardPricingSummary(model: CatalogModelItem): string {
+  if (model.isFree) return 'Gratuito';
+  const inVal = model.pricing?.inputPerMillionUsd;
+  const outVal = model.pricing?.outputPerMillionUsd;
+  if (typeof inVal === 'number' && typeof outVal === 'number') {
+    return `${formatCompactPrice(inVal)} / ${formatCompactPrice(outVal)} por 1M`;
+  }
+  return 'Pago';
+}
+
+function formatUsdAmount(usd: number | null | undefined): string {
+  if (typeof usd !== 'number' || !Number.isFinite(usd)) return '—';
+  if (usd > 0 && usd < 0.01) return `$${usd.toFixed(4)}`;
+  return `$${usd.toFixed(2)}`;
+}
+
+function formatAuditoriaPdfSummary(model: CatalogModelItem): { label: string; detail: string; positive: boolean } {
+  if (!model.supportsTools) {
+    return {
+      label: 'Incompatível com Auditoria',
+      detail: 'Não suporta consulta aos documentos indexados da Auditoria.',
+      positive: false,
+    };
+  }
+  if (model.supportsPdfReading) {
+    return {
+      label: 'Busca indexada + leitura direta de PDFs',
+      detail: 'Consulta documentos indexados e também interpreta imagens/PDFs enviados diretamente.',
+      positive: true,
+    };
+  }
+  return {
+    label: 'Busca em documentos indexados (texto)',
+    detail: 'Consulta documentos já indexados na Auditoria. PDFs digitalizados sem texto selecionável exigem leitura visual/OCR.',
+    positive: true,
+  };
+}
 
 const ModelModalContent: React.FC<ModelModalProps> = ({
   isOpen,
   initialValue = '',
   capabilities = {},
+  privacyPolicy = DEFAULT_AGENT_DATA_PRIVACY_POLICY,
+  dataPrivacyAcknowledged = false,
+  privacyCapabilities: initialPrivacyCapabilities = null,
+  onChangePrivacy,
   onSave,
   onClose,
 }) => {
@@ -196,53 +298,90 @@ const ModelModalContent: React.FC<ModelModalProps> = ({
   const safeInitialValue = String(initialValue || '').trim();
   const [selectedModelId, setSelectedModelId] = useState<string>(safeInitialValue);
   const [searchQuery, setSearchQuery] = useState('');
-  const [providerFilter, setProviderFilter] = useState<ProviderFilter>('all');
+  const [tierFilter, setTierFilter] = useState<TierFilter>('all');
+  const [developerFilter, setDeveloperFilter] = useState<string>('__all__');
+  const [onlyCompatible, setOnlyCompatible] = useState<boolean>(false);
   const [catalog, setCatalog] = useState<CatalogModelItem[]>([]);
-  const [providerStatus, setProviderStatus] = useState<{
-    openai?: ProviderCatalogStatus;
-    google?: ProviderCatalogStatus;
-  }>({});
+  const [openrouterStatus, setOpenrouterStatus] = useState<OpenRouterCatalogStatus | null>(null);
+  const [privacyCaps, setPrivacyCaps] = useState<OpenRouterPrivacyCapabilities>(
+    () => initialPrivacyCapabilities || getDefaultPrivacyCapabilities()
+  );
+  const [localPrivacyPolicy, setLocalPrivacyPolicy] = useState<AgentDataPrivacyPolicy>(privacyPolicy);
+  const [localAcknowledged, setLocalAcknowledged] = useState<boolean>(dataPrivacyAcknowledged);
   const [isLoading, setIsLoading] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
   const [costModalModel, setCostModalModel] = useState<CatalogModelItem | null>(null);
 
-  const evaluateModelCompatibility = (
-    model: CatalogModelItem,
-    agentCaps: Record<string, boolean> = {}
-  ): { isCompatible: boolean; reason?: string } => {
-    const mId = String(model?.id || '').trim().toLowerCase();
-    const reqCrm = Boolean(agentCaps.crm || agentCaps.google_drive || agentCaps.memorias || agentCaps.agenda);
-    const reqAuditoria = Boolean(agentCaps.auditoria);
+  // Dropdown "Todas as desenvolvedoras" & menu "Filtros"
+  const [devDropdownOpen, setDevDropdownOpen] = useState(false);
+  const [devSearchQuery, setDevSearchQuery] = useState('');
+  const [filtersMenuOpen, setFiltersMenuOpen] = useState(false);
+  const devDropdownRef = useRef<HTMLDivElement>(null);
+  const filtersMenuRef = useRef<HTMLDivElement>(null);
 
-    const supportsTools = model.supportsTools === true && !mId.includes('o1-preview') && !mId.includes('o1-mini');
-    if ((reqCrm || reqAuditoria) && !supportsTools) {
-      return {
-        isCompatible: false,
-        reason: 'Sem suporte comprovado a chamadas de ferramentas (Function Calling) exigidas pelas capacidades ativas.',
-      };
-    }
-
-    const supportsPdf = model.supportsPdfReading === true;
-    if (reqAuditoria && !supportsPdf) {
-      return {
-        isCompatible: false,
-        reason: 'Sem suporte comprovado à leitura de PDFs exigida para a capacidade Auditoria.',
-      };
-    }
-
-    return { isCompatible: true };
-  };
+  // Admin usage & credits panel state
+  const [usageData, setUsageData] = useState<OpenRouterAdminUsageResponse | null>(null);
+  const [isLoadingUsage, setIsLoadingUsage] = useState(false);
 
   useEffect(() => {
     setSelectedModelId(String(initialValue || '').trim());
     setSearchQuery('');
-  }, [initialValue, isOpen]);
+    setDeveloperFilter('__all__');
+    setTierFilter('all');
+    setDevDropdownOpen(false);
+    setDevSearchQuery('');
+    setFiltersMenuOpen(false);
+    setRefreshError(null);
+    setLocalPrivacyPolicy(privacyPolicy);
+    setLocalAcknowledged(privacyPolicy === 'safety_retention' && dataPrivacyAcknowledged);
+    if (initialPrivacyCapabilities) {
+      setPrivacyCaps(initialPrivacyCapabilities);
+    }
+  }, [initialValue, isOpen, privacyPolicy, dataPrivacyAcknowledged, initialPrivacyCapabilities]);
+
+  // Fechar popovers ao clicar fora ou pressionar Escape
+  useEffect(() => {
+    if (!devDropdownOpen && !filtersMenuOpen) return;
+
+    const handleClickOutside = (e: MouseEvent) => {
+      if (
+        devDropdownOpen &&
+        devDropdownRef.current &&
+        !devDropdownRef.current.contains(e.target as Node)
+      ) {
+        setDevDropdownOpen(false);
+      }
+      if (
+        filtersMenuOpen &&
+        filtersMenuRef.current &&
+        !filtersMenuRef.current.contains(e.target as Node)
+      ) {
+        setFiltersMenuOpen(false);
+      }
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setDevDropdownOpen(false);
+        setFiltersMenuOpen(false);
+      }
+    };
+
+    document.addEventListener('mousedown', handleClickOutside);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [devDropdownOpen, filtersMenuOpen]);
 
   useEffect(() => {
     if (!isOpen) return;
 
     let isMounted = true;
     setIsLoading(true);
+    setRefreshError(null);
 
     fetchDynamicModelCatalog()
       .then((res) => {
@@ -250,33 +389,55 @@ const ModelModalContent: React.FC<ModelModalProps> = ({
         setIsLoading(false);
         if (res && res.ok && Array.isArray(res.catalog)) {
           setCatalog(res.catalog.filter(Boolean));
-          if (res.providerStatus && typeof res.providerStatus === 'object') {
-            setProviderStatus(res.providerStatus);
-          }
         } else {
           setCatalog([]);
-          if (res?.providerStatus) {
-            setProviderStatus(res.providerStatus);
-          }
+          if (res?.lastError) setRefreshError(res.lastError);
+        }
+        if (res?.openrouterStatus) {
+          setOpenrouterStatus(res.openrouterStatus);
+        }
+        if (res?.privacyCapabilities) {
+          setPrivacyCaps(res.privacyCapabilities);
         }
       })
       .catch((err) => {
         if (!isMounted) return;
         setIsLoading(false);
         setCatalog([]);
-        console.error('Falha ao carregar catálogo dinâmico:', err);
+        setRefreshError(err?.message || 'Falha ao consultar lista de modelos.');
       });
+
+    if (isAdmin) {
+      setIsLoadingUsage(true);
+      fetchOpenRouterAdminUsage(false)
+        .then((uRes) => {
+          if (!isMounted) return;
+          setIsLoadingUsage(false);
+          setUsageData(uRes);
+        })
+        .catch((err) => {
+          if (!isMounted) return;
+          setIsLoadingUsage(false);
+          setUsageData({
+            ok: false,
+            keyConfigured: false,
+            keyUsage: null,
+            credits: null,
+            billingUrl: 'https://openrouter.ai/settings/credits',
+            error: err?.message || 'Erro ao consultar consumo.',
+          });
+        });
+    }
 
     return () => {
       isMounted = false;
     };
-  }, [isOpen]);
-
-  if (!isOpen) return null;
+  }, [isOpen, isAdmin]);
 
   const handleManualRefresh = async () => {
     if (!isAdmin || isRefreshing) return;
     setIsRefreshing(true);
+    setRefreshError(null);
 
     try {
       const res = await refreshDynamicModelCatalog();
@@ -284,350 +445,807 @@ const ModelModalContent: React.FC<ModelModalProps> = ({
 
       if (res && res.ok && Array.isArray(res.catalog)) {
         setCatalog(res.catalog.filter(Boolean));
-        if (res.providerStatus) {
-          setProviderStatus(res.providerStatus);
+        if (res.openrouterStatus) {
+          setOpenrouterStatus(res.openrouterStatus);
         }
+        if (res.privacyCapabilities) {
+          setPrivacyCaps(res.privacyCapabilities);
+        }
+      } else if (res?.error) {
+        setRefreshError(res.error);
       }
     } catch (err: any) {
       setIsRefreshing(false);
-      console.error('Erro ao atualizar catálogo:', err);
+      setRefreshError(err?.message || 'Erro ao atualizar modelos.');
     }
   };
 
+  const handleRefreshUsage = async () => {
+    if (!isAdmin || isLoadingUsage) return;
+    setIsLoadingUsage(true);
+    try {
+      const res = await fetchOpenRouterAdminUsage(true);
+      setUsageData(res);
+    } finally {
+      setIsLoadingUsage(false);
+    }
+  };
+
+  const safeCatalog = useMemo(() => (Array.isArray(catalog) ? catalog.filter((m) => m && m.id) : []), [catalog]);
+
+  const freeCount = useMemo(() => safeCatalog.filter((m) => m.isFree).length, [safeCatalog]);
+  const paidCount = useMemo(() => safeCatalog.filter((m) => !m.isFree).length, [safeCatalog]);
+
+  const privacyEvalOptions = useMemo(
+    () => ({
+      privacyPolicy: localPrivacyPolicy,
+      safetyRetentionValidated: Boolean(privacyCaps?.safetyRetentionValidated),
+      dataPrivacyAcknowledged: Boolean(localAcknowledged),
+    }),
+    [localPrivacyPolicy, privacyCaps?.safetyRetentionValidated, localAcknowledged]
+  );
+
+  const filterResult = useMemo(
+    () =>
+      filterCatalogModels<CatalogModelItem>(safeCatalog, {
+        tierFilter,
+        developerFilter,
+        onlyCompatible,
+        searchQuery,
+        capabilities,
+        ...privacyEvalOptions,
+      }),
+    [safeCatalog, tierFilter, developerFilter, onlyCompatible, searchQuery, capabilities, privacyEvalOptions]
+  );
+
+  // Garantir reset limpo somente se uma opção inexistente desaparecer após refresh
+  useEffect(() => {
+    if (
+      developerFilter !== '__all__' &&
+      !filterResult.developerOptions.some((f) => f.key === developerFilter)
+    ) {
+      setDeveloperFilter('__all__');
+    }
+  }, [developerFilter, filterResult.developerOptions]);
+
+  const selectedDeveloperOption = useMemo(
+    () =>
+      filterResult.developerOptions.find((opt) => opt.key === developerFilter) ||
+      filterResult.developerOptions[0] || {
+        key: '__all__',
+        label: 'Todas as desenvolvedoras',
+        shortLabel: 'Todas',
+        count: safeCatalog.length,
+        compatibleCount: safeCatalog.length,
+        unavailableReason: null,
+      },
+    [filterResult.developerOptions, developerFilter, safeCatalog.length]
+  );
+
+  const visibleDeveloperDropdownOptions = useMemo(() => {
+    const q = devSearchQuery.trim().toLowerCase();
+    if (!q) return filterResult.developerOptions;
+    return filterResult.developerOptions.filter(
+      (opt) =>
+        opt.key === '__all__' ||
+        opt.label.toLowerCase().includes(q) ||
+        opt.shortLabel.toLowerCase().includes(q) ||
+        opt.key.toLowerCase().includes(q)
+    );
+  }, [filterResult.developerOptions, devSearchQuery]);
+
+  const legacyResolution = useMemo(
+    () =>
+      resolveLegacyModelForModal<CatalogModelItem>(
+        safeInitialValue,
+        safeCatalog,
+        capabilities,
+        privacyEvalOptions
+      ),
+    [safeInitialValue, safeCatalog, capabilities, privacyEvalOptions]
+  );
+
+  const selectedModelObj = useMemo(
+    () => safeCatalog.find((m) => m && String(m.id).toLowerCase() === selectedModelId.toLowerCase()) || null,
+    [selectedModelId, safeCatalog]
+  );
+
+  const selectedModelCompatibility = useMemo(() => {
+    if (!selectedModelId) {
+      return {
+        isCompatible: false,
+        tier: 'incompatible' as const,
+        requiresSafetyRetention: false,
+        reason: 'Selecione um modelo da lista.',
+      };
+    }
+    if (!selectedModelObj) {
+      return {
+        isCompatible: false,
+        tier: 'incompatible' as const,
+        requiresSafetyRetention: false,
+        reason: legacyResolution.isLegacy && selectedModelId === safeInitialValue
+          ? legacyResolution.guidance
+          : `Modelo "${selectedModelId}" não encontrado no catálogo ativo.`,
+      };
+    }
+    return evaluateModelCompatibility(selectedModelObj, capabilities, privacyEvalOptions);
+  }, [selectedModelId, selectedModelObj, capabilities, legacyResolution, safeInitialValue, privacyEvalOptions]);
+
+  const freeBreakdown = openrouterStatus?.freeModelsBreakdown || null;
+  const isSafetyRetentionAvailable = Boolean(privacyCaps?.safetyRetentionValidated);
+
+  if (!isOpen) return null;
+
   const handleSave = () => {
+    if (!selectedModelId || !selectedModelCompatibility.isCompatible) return;
     onSave(selectedModelId);
     onClose();
   };
 
-  // Filtragem
-  const safeCatalog = useMemo(() => (Array.isArray(catalog) ? catalog.filter((m) => m && m.id) : []), [catalog]);
-
-  const openAiCount = safeCatalog.filter((m) => m?.provider === 'openai').length;
-  const googleCount = safeCatalog.filter((m) => m?.provider === 'google').length;
-
-  const filteredModels = useMemo(() => {
-    const q = (searchQuery || '').trim().toLowerCase();
-    return safeCatalog.filter((m) => {
-      if (!m || typeof m !== 'object') return false;
-      if (providerFilter === 'openai' && m.provider !== 'openai') return false;
-      if (providerFilter === 'google' && m.provider !== 'google') return false;
-
-      if (q) {
-        const matchesName = String(m.displayName || '').toLowerCase().includes(q);
-        const matchesId = String(m.id || '').toLowerCase().includes(q);
-        const matchesDesc = String(m.description || '').toLowerCase().includes(q);
-        return matchesName || matchesId || matchesDesc;
-      }
-      return true;
-    });
-  }, [safeCatalog, providerFilter, searchQuery]);
-
-  // Obter o nome de exibição do modelo atualmente selecionado
-  const selectedModelDisplayName = useMemo(() => {
-    if (!selectedModelId) return 'Nenhum';
-    const found = safeCatalog.find(
-      (m) => m && String(m.id).toLowerCase() === selectedModelId.toLowerCase()
-    );
-    return found?.displayName || selectedModelId;
-  }, [selectedModelId, safeCatalog]);
-
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 backdrop-blur-md animate-in fade-in duration-150 font-['Roboto',sans-serif]"
+      className="fixed inset-0 z-50 dark flex items-center justify-center p-4 bg-black/85 backdrop-blur-md animate-in fade-in duration-150 font-['Roboto',sans-serif]"
       onClick={onClose}
     >
-      {/* Outer Shell with Neon Gradient Border */}
       <div
-        className="w-full max-w-3xl neon-modal-shell overflow-hidden shadow-2xl flex flex-col h-[90vh] max-h-[800px]"
+        className="w-full max-w-4xl neon-modal-shell overflow-hidden shadow-2xl flex flex-col h-[90vh] max-h-[840px]"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="neon-modal-inner p-6 sm:p-7 flex flex-col overflow-hidden flex-1">
+        <div className="neon-modal-inner p-5 sm:p-6 flex flex-col overflow-hidden flex-1">
           {/* Header */}
-          <div className="flex items-start justify-between pb-4 shrink-0">
-            <div className="flex items-center gap-3.5">
-              <div className="w-12 h-12 rounded-2xl bg-fuchsia-500/10 border border-fuchsia-500/40 flex items-center justify-center text-fuchsia-400 shadow-[0_0_15px_rgba(217,70,239,0.35)] shrink-0">
-                <Cpu className="w-6 h-6 stroke-[2.2]" />
+          <div className="flex items-start justify-between pb-3 shrink-0 gap-3">
+            <div className="flex items-center gap-3.5 min-w-0">
+              <div className="w-11 h-11 rounded-2xl bg-fuchsia-500/10 border border-fuchsia-500/40 flex items-center justify-center text-fuchsia-400 shadow-[0_0_15px_rgba(217,70,239,0.35)] shrink-0">
+                <Cpu className="w-5 h-5 stroke-[2.2]" />
               </div>
-              <div className="flex items-center gap-2">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <h3 className="text-xl font-bold text-white tracking-wide">
-                      Modelo do Agente
-                    </h3>
-                    <InfoTooltip
-                      title="Modelo do Agente"
-                      content="Selecione o modelo de inteligência artificial homologado responsável pelo raciocínio e geração de respostas deste agente."
-                      secondaryText="Os modelos com suporte a ferramentas e chamadas de API nativas oferecem maior precisão em auditorias."
-                      theme="dark"
-                    />
-                  </div>
-                  <p className="text-xs text-slate-400 mt-0.5">
-                    Escolha o modelo de IA que será usado por este agente.
-                  </p>
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <h3 className="text-xl font-bold text-white tracking-wide">
+                    Modelo do Agente
+                  </h3>
+                  <InfoTooltip
+                    title="Sobre a escolha do modelo"
+                    content="Cada modelo oferece um equilíbrio diferente entre custo, velocidade e capacidade para consultar dados do CRM ou documentos da Auditoria."
+                    secondaryText="Todos os modelos compatíveis operam sem armazenamento dos seus dados pelos provedores."
+                    theme="dark"
+                  />
                 </div>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Escolha a inteligência artificial que será utilizada por este agente.
+                </p>
               </div>
             </div>
 
             <button
               type="button"
               onClick={onClose}
-              className="p-1.5 rounded-xl text-slate-400 hover:text-white hover:bg-[#242428] transition-colors cursor-pointer"
+              className="p-1.5 rounded-xl text-slate-400 hover:text-white hover:bg-[#242428] transition-colors cursor-pointer shrink-0"
               aria-label="Fechar"
             >
               <X className="w-5 h-5" />
             </button>
           </div>
 
-          {/* Subheader: Tabs de Filtro por Provedor + Botão Atualizar Modelos */}
-          <div className="flex items-center justify-between gap-3 flex-wrap pb-3.5 shrink-0">
-            {/* Tabs */}
-            <div className="flex items-center gap-2 flex-wrap">
-              {/* Tab Todos */}
+          {/* Barra compacta de Consumo OpenRouter (Apenas Admins) */}
+          {isAdmin && (
+            <div className="mb-3 px-3.5 py-2 rounded-2xl bg-[#18181d] border border-[#2c2c33] flex items-center justify-between gap-3 flex-wrap shrink-0 text-[11px]">
+              <div className="flex items-center gap-3 flex-wrap min-w-0">
+                <span className="inline-flex items-center gap-1.5 text-slate-300 font-semibold">
+                  <Wallet className="w-3.5 h-3.5 text-fuchsia-400 shrink-0" />
+                  <span>Consumo de IA:</span>
+                </span>
+
+                {isLoadingUsage && !usageData ? (
+                  <span className="text-slate-400">Consultando consumo...</span>
+                ) : usageData?.ok && usageData.keyUsage ? (
+                  <div className="flex items-center gap-x-2.5 gap-y-1 flex-wrap font-mono tabular-nums text-slate-300">
+                    <span>
+                      Mês:{' '}
+                      <strong className="text-white">
+                        {formatUsdAmount(usageData.keyUsage.usageMonthlyUsd)}
+                      </strong>
+                    </span>
+                    <span className="text-slate-600">·</span>
+                    <span>
+                      Limite:{' '}
+                      <strong className="text-white">
+                        {usageData.keyUsage.limitUsd !== null
+                          ? formatUsdAmount(usageData.keyUsage.limitUsd)
+                          : 'Sem limite'}
+                      </strong>
+                    </span>
+                    {usageData.keyUsage.limitRemainingUsd !== null && (
+                      <>
+                        <span className="text-slate-600">·</span>
+                        <span>
+                          Restante:{' '}
+                          <strong className="text-emerald-400">
+                            {formatUsdAmount(usageData.keyUsage.limitRemainingUsd)}
+                          </strong>
+                        </span>
+                      </>
+                    )}
+                    {usageData.credits?.available && (
+                      <>
+                        <span className="text-slate-600">·</span>
+                        <span>
+                          Saldo:{' '}
+                          <strong className="text-emerald-400">
+                            {formatUsdAmount(usageData.credits.remainingCreditsUsd)}
+                          </strong>
+                        </span>
+                      </>
+                    )}
+                  </div>
+                ) : (
+                  <span className="text-amber-300/90 font-sans">
+                    {usageData?.error || 'Consumo indisponível no momento.'}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleRefreshUsage}
+                  disabled={isLoadingUsage}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#242428] hover:bg-[#303034] border border-[#36363e] text-slate-300 hover:text-white transition-colors cursor-pointer disabled:opacity-50"
+                  title="Atualizar consumo agora"
+                >
+                  <RefreshCw className={`w-3 h-3 ${isLoadingUsage ? 'animate-spin text-fuchsia-400' : ''}`} />
+                  <span>Atualizar</span>
+                </button>
+                <a
+                  href={usageData?.billingUrl || 'https://openrouter.ai/settings/credits'}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#242428] hover:bg-[#303034] border border-[#36363e] text-fuchsia-300 hover:text-fuchsia-200 transition-colors font-medium"
+                >
+                  <span>Gerenciar créditos</span>
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+              </div>
+            </div>
+          )}
+
+          {/* Faixa compacta de Política de Privacidade do Agente (2 opções estritas, sem treinamento) */}
+          <div className="mb-2.5 px-3.5 py-2 rounded-2xl bg-[#18181d] border border-[#2c2c33] space-y-2 shrink-0 text-xs">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-2">
+                <ShieldCheck
+                  className={`w-3.5 h-3.5 shrink-0 ${
+                    localPrivacyPolicy === 'safety_retention' ? 'text-amber-400' : 'text-emerald-400'
+                  }`}
+                />
+                <span className="font-semibold text-slate-200">Privacidade dos dados:</span>
+              </div>
+
+              <div className="flex items-center gap-1.5 flex-wrap" role="radiogroup" aria-label="Nível de privacidade no seletor">
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={localPrivacyPolicy === 'max_privacy'}
+                  disabled={!isAdmin}
+                  onClick={async () => {
+                    if (!isAdmin) return;
+                    setLocalPrivacyPolicy('max_privacy');
+                    setLocalAcknowledged(false);
+                    if (onChangePrivacy) {
+                      await onChangePrivacy('max_privacy', false);
+                    }
+                  }}
+                  className={`px-2.5 py-1 rounded-xl text-[11px] font-medium border transition-colors ${
+                    localPrivacyPolicy === 'max_privacy'
+                      ? 'bg-emerald-950/60 border-emerald-500/70 text-emerald-200'
+                      : 'bg-[#242428] border-[#303034] text-slate-300 hover:text-white'
+                  } ${!isAdmin ? 'opacity-65 cursor-not-allowed' : 'cursor-pointer'}`}
+                >
+                  {MAX_PRIVACY_LABEL}
+                </button>
+
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={localPrivacyPolicy === 'safety_retention'}
+                  aria-disabled={!isSafetyRetentionAvailable || !isAdmin}
+                  disabled={!isSafetyRetentionAvailable || !isAdmin}
+                  onClick={() => {
+                    if (!isSafetyRetentionAvailable || !isAdmin) return;
+                    setLocalPrivacyPolicy('safety_retention');
+                  }}
+                  className={`px-2.5 py-1 rounded-xl text-[11px] font-medium border transition-colors ${
+                    localPrivacyPolicy === 'safety_retention'
+                      ? 'bg-amber-950/50 border-amber-500/70 text-amber-200'
+                      : 'bg-[#242428] border-[#303034] text-slate-300'
+                  } ${
+                    !isSafetyRetentionAvailable || !isAdmin
+                      ? 'opacity-55 cursor-not-allowed'
+                      : 'hover:text-white cursor-pointer'
+                  }`}
+                  title={!isSafetyRetentionAvailable ? SAFETY_RETENTION_UNAVAILABLE_TEXT : SAFETY_RETENTION_LABEL}
+                >
+                  {SAFETY_RETENTION_LABEL}
+                </button>
+              </div>
+            </div>
+
+            {!isSafetyRetentionAvailable && (
+              <p className="text-[11px] text-amber-300/90 flex items-center gap-1.5">
+                <ShieldAlert className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <span>{SAFETY_RETENTION_LABEL}: {SAFETY_RETENTION_UNAVAILABLE_TEXT}</span>
+              </p>
+            )}
+
+            {isSafetyRetentionAvailable && localPrivacyPolicy === 'safety_retention' && (
+              <label className="flex items-start gap-2 pt-1.5 border-t border-[#2b2b33] cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={localAcknowledged}
+                  disabled={!isAdmin}
+                  onChange={async (e) => {
+                    const checked = e.target.checked;
+                    setLocalAcknowledged(checked);
+                    if (checked && isAdmin && onChangePrivacy) {
+                      await onChangePrivacy('safety_retention', true);
+                    }
+                  }}
+                  className="mt-0.5 rounded border-amber-500/60 bg-[#242428] text-amber-500 focus:ring-amber-500/40 cursor-pointer"
+                />
+                <span className="text-[11px] text-amber-100 leading-snug">
+                  {SAFETY_RETENTION_CONFIRMATION_TEXT}
+                </span>
+              </label>
+            )}
+          </div>
+
+          {/* Barra Única de Filtros: [Todos | Gratuitos | Pagos] + [Todas as desenvolvedoras v] + [Filtros] + [Atualizar] */}
+          <div className="flex items-center justify-between gap-2 flex-wrap pb-2.5 shrink-0">
+            <div className="flex items-center gap-1.5 flex-wrap">
               <button
                 type="button"
-                onClick={() => setProviderFilter('all')}
-                className={`px-4 py-2 rounded-2xl text-xs font-semibold transition-all cursor-pointer ${
-                  providerFilter === 'all'
-                    ? 'bg-[#3b1849] border-2 border-fuchsia-500/80 text-white shadow-[0_0_12px_rgba(217,70,239,0.35)]'
+                onClick={() => setTierFilter('all')}
+                className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer tabular-nums ${
+                  tierFilter === 'all'
+                    ? 'bg-[#3b1849] border border-fuchsia-500/80 text-white'
                     : 'bg-[#242428] border border-[#303034] text-slate-300 hover:text-white hover:bg-[#303034]'
                 }`}
               >
                 Todos ({safeCatalog.length})
               </button>
 
-              {/* Tab OpenAI */}
               <button
                 type="button"
-                onClick={() => setProviderFilter('openai')}
-                className={`px-4 py-2 rounded-2xl text-xs font-semibold flex items-center gap-2 transition-all cursor-pointer ${
-                  providerFilter === 'openai'
-                    ? 'bg-[#3b1849] border-2 border-fuchsia-500/80 text-white shadow-[0_0_12px_rgba(217,70,239,0.35)]'
+                onClick={() => setTierFilter('free')}
+                className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer tabular-nums ${
+                  tierFilter === 'free'
+                    ? 'bg-[#3b1849] border border-fuchsia-500/80 text-white'
                     : 'bg-[#242428] border border-[#303034] text-slate-300 hover:text-white hover:bg-[#303034]'
                 }`}
               >
-                <OpenAILogo className="w-4 h-4" />
-                <span>OpenAI ({openAiCount})</span>
+                Gratuitos ({freeCount})
               </button>
 
-              {/* Tab Google Gemini */}
               <button
                 type="button"
-                onClick={() => setProviderFilter('google')}
-                className={`px-4 py-2 rounded-2xl text-xs font-semibold flex items-center gap-2 transition-all cursor-pointer ${
-                  providerFilter === 'google'
-                    ? 'bg-[#3b1849] border-2 border-fuchsia-500/80 text-white shadow-[0_0_12px_rgba(217,70,239,0.35)]'
+                onClick={() => setTierFilter('paid')}
+                className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer tabular-nums ${
+                  tierFilter === 'paid'
+                    ? 'bg-[#3b1849] border border-fuchsia-500/80 text-white'
                     : 'bg-[#242428] border border-[#303034] text-slate-300 hover:text-white hover:bg-[#303034]'
                 }`}
               >
-                <GeminiLogo className="w-4 h-4" />
-                <span>Google Gemini ({googleCount})</span>
+                Pagos ({paidCount})
               </button>
             </div>
 
-            {/* Botão Atualizar Modelos */}
-            {isAdmin && (
-              <button
-                type="button"
-                onClick={handleManualRefresh}
-                disabled={isRefreshing}
-                className="flex items-center gap-2 px-4 py-2 rounded-2xl text-xs font-medium text-slate-300 bg-[#242428] hover:bg-[#303034] hover:text-white transition-all cursor-pointer border border-[#303034] disabled:opacity-50 shrink-0"
-                title="Atualizar lista de modelos oficiais via API"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin text-fuchsia-400' : ''}`} />
-                <span>{isRefreshing ? 'Atualizando...' : 'Atualizar Modelos'}</span>
-              </button>
-            )}
-          </div>
+            <div className="flex items-center gap-2 flex-wrap">
+              {/* Seletor Suspenso Único de Desenvolvedoras */}
+              <div className="relative" ref={devDropdownRef}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDevDropdownOpen((prev) => !prev);
+                    setFiltersMenuOpen(false);
+                  }}
+                  aria-haspopup="listbox"
+                  aria-expanded={devDropdownOpen}
+                  aria-label="Selecionar desenvolvedora"
+                  className={`flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-medium border transition-colors cursor-pointer max-w-[230px] ${
+                    developerFilter !== '__all__'
+                      ? 'bg-[#3b1849]/70 border-fuchsia-500/70 text-white'
+                      : 'bg-[#242428] border-[#303034] text-slate-200 hover:bg-[#303034] hover:text-white'
+                  }`}
+                >
+                  {developerFilter !== '__all__' ? (
+                    <DeveloperLogo
+                      developer={selectedDeveloperOption.shortLabel}
+                      developerSlug={selectedDeveloperOption.key}
+                      size="sm"
+                    />
+                  ) : (
+                    <Building2 className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                  )}
+                  <span className="truncate">{selectedDeveloperOption.label}</span>
+                  <span className="text-[11px] font-mono text-slate-400 tabular-nums shrink-0">
+                    ({selectedDeveloperOption.count})
+                  </span>
+                  <ChevronDown className={`w-3.5 h-3.5 text-slate-400 shrink-0 transition-transform ${devDropdownOpen ? 'rotate-180' : ''}`} />
+                </button>
 
-          {/* Diagnostic Banners para Provedores sem Chave ou com Erro de Conexão */}
-          {(() => {
-            const hasMissingKey =
-              providerStatus.openai?.state === 'missing_key' || providerStatus.google?.state === 'missing_key';
-            const hasError =
-              providerStatus.openai?.state === 'network_error' || providerStatus.google?.state === 'network_error';
+                {devDropdownOpen && (
+                  <div
+                    role="listbox"
+                    aria-label="Desenvolvedoras disponíveis"
+                    className="absolute right-0 sm:left-0 mt-1.5 w-72 sm:w-80 bg-[#1a1a20] border border-[#383842] rounded-2xl shadow-2xl z-40 overflow-hidden animate-in fade-in duration-100"
+                  >
+                    {filterResult.developerOptions.length > 7 && (
+                      <div className="p-2 border-b border-[#2b2b33]">
+                        <div className="relative">
+                          <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2 pointer-events-none" />
+                          <input
+                            type="text"
+                            value={devSearchQuery}
+                            onChange={(e) => setDevSearchQuery(e.target.value)}
+                            placeholder="Buscar desenvolvedora..."
+                            autoFocus
+                            className="w-full bg-[#24242b] border border-[#34343e] focus:border-fuchsia-500/70 rounded-xl pl-8 pr-7 py-1.5 text-xs text-white placeholder-slate-400 focus:outline-none"
+                          />
+                          {devSearchQuery && (
+                            <button
+                              type="button"
+                              onClick={() => setDevSearchQuery('')}
+                              className="absolute right-2 top-1.5 text-slate-400 hover:text-white cursor-pointer"
+                              aria-label="Limpar busca de empresa"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )}
 
-            if (!hasMissingKey && !hasError) return null;
+                    <div className="max-h-64 overflow-y-auto p-1.5 space-y-0.5 custom-scrollbar">
+                      {visibleDeveloperDropdownOptions.length === 0 ? (
+                        <div className="px-3 py-4 text-center text-xs text-slate-400">
+                          Nenhuma desenvolvedora encontrada.
+                        </div>
+                      ) : (
+                        visibleDeveloperDropdownOptions.map((opt) => {
+                          const isSelected = developerFilter === opt.key;
+                          const isUnavailable = opt.count === 0 || (onlyCompatible && opt.compatibleCount === 0);
+                          return (
+                            <button
+                              key={opt.key}
+                              type="button"
+                              role="option"
+                              aria-selected={isSelected}
+                              onClick={() => {
+                                setDeveloperFilter(opt.key);
+                                setDevDropdownOpen(false);
+                                setDevSearchQuery('');
+                              }}
+                              className={`w-full px-2.5 py-2 rounded-xl text-left flex items-center justify-between gap-2 text-xs transition-colors cursor-pointer ${
+                                isSelected
+                                  ? 'bg-[#3b1849] text-white border border-fuchsia-500/60'
+                                  : 'text-slate-200 hover:bg-[#27272f] border border-transparent'
+                              }`}
+                            >
+                              <div className="flex items-center gap-2 min-w-0">
+                                {opt.key === '__all__' ? (
+                                  <span className="w-5 h-5 rounded-md bg-[#24242b] border border-[#34343e] flex items-center justify-center shrink-0">
+                                    <Building2 className="w-3 h-3 text-slate-300" />
+                                  </span>
+                                ) : (
+                                  <DeveloperLogo
+                                    developer={opt.shortLabel}
+                                    developerSlug={opt.key}
+                                    size="sm"
+                                  />
+                                )}
+                                <div className="min-w-0">
+                                  <span className="font-medium truncate block">{opt.label}</span>
+                                  {opt.unavailableReason && (
+                                    <span className="text-[10px] text-amber-400/90 block truncate">
+                                      Indisponível para este agente
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
 
-            return (
-              <div className="mb-3 space-y-2 shrink-0">
-                {providerStatus.openai?.state === 'missing_key' && (
-                  <div className="p-3 rounded-xl bg-amber-950/40 border border-amber-500/40 text-amber-200 text-xs flex items-center justify-between gap-3">
-                    <div className="flex items-center gap-2">
-                      <KeyRound className="w-4 h-4 text-amber-400 shrink-0" />
-                      <span>
-                        <strong>OpenAI:</strong> Chave <code className="font-mono bg-black/40 px-1 py-0.5 rounded text-amber-300">OPENAI_API_KEY</code> não configurada. Exibindo catálogo padrão homologado.
-                      </span>
+                              <span
+                                className={`text-[11px] font-mono tabular-nums shrink-0 ${
+                                  isUnavailable ? 'text-amber-400/80' : 'text-slate-400'
+                                }`}
+                              >
+                                {opt.count}
+                              </span>
+                            </button>
+                          );
+                        })
+                      )}
                     </div>
-                  </div>
-                )}
-                {providerStatus.google?.state === 'missing_key' && (
-                  <div className="p-3 rounded-xl bg-amber-950/40 border border-amber-500/40 text-amber-200 text-xs flex items-center justify-between gap-3">
-                    <div className="flex items-center gap-2">
-                      <KeyRound className="w-4 h-4 text-amber-400 shrink-0" />
-                      <span>
-                        <strong>Google Gemini:</strong> Chave <code className="font-mono bg-black/40 px-1 py-0.5 rounded text-amber-300">GEMINI_API_KEY</code> não configurada. Exibindo catálogo padrão homologado.
-                      </span>
-                    </div>
-                  </div>
-                )}
-                {(providerStatus.openai?.state === 'network_error' || providerStatus.google?.state === 'network_error') && (
-                  <div className="p-3 rounded-xl bg-rose-950/40 border border-rose-500/40 text-rose-200 text-xs flex items-center gap-2">
-                    <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
-                    <span>
-                      Falha de conexão ao consultar endpoint oficial do provedor. Exibindo modelos mantidos em cache.
-                    </span>
                   </div>
                 )}
               </div>
-            );
-          })()}
 
-          {/* Campo de Pesquisa */}
-          <div className="relative pb-4 shrink-0">
-            <Search className="w-4 h-4 text-slate-400 absolute left-4 top-3 pointer-events-none" />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Buscar modelo por nome..."
-              className="w-full bg-[#242428] border border-[#303034] focus:border-fuchsia-500/70 focus:ring-1 focus:ring-fuchsia-500/30 rounded-2xl pl-11 pr-4 py-2.5 text-xs text-white placeholder-slate-400 focus:outline-none transition-colors"
-            />
-            {searchQuery && (
-              <button
-                type="button"
-                onClick={() => setSearchQuery('')}
-                className="absolute right-3.5 top-2.5 text-slate-400 hover:text-white p-0.5"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
+              {/* Menu compacto de Filtros Avançados ("Apenas compatíveis") */}
+              <div className="relative" ref={filtersMenuRef}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFiltersMenuOpen((prev) => !prev);
+                    setDevDropdownOpen(false);
+                  }}
+                  aria-expanded={filtersMenuOpen}
+                  aria-label="Filtros avançados"
+                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium border transition-colors cursor-pointer ${
+                    onlyCompatible
+                      ? 'bg-emerald-950/60 border-emerald-500/60 text-emerald-200'
+                      : 'bg-[#242428] border-[#303034] text-slate-300 hover:text-white hover:bg-[#303034]'
+                  }`}
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5" />
+                  <span>Filtros</span>
+                  {onlyCompatible && (
+                    <span className="px-1.5 py-0.2 rounded-full bg-emerald-500/20 text-emerald-300 text-[10px] font-mono tabular-nums">
+                      1
+                    </span>
+                  )}
+                </button>
+
+                {filtersMenuOpen && (
+                  <div className="absolute right-0 mt-1.5 w-72 bg-[#1a1a20] border border-[#383842] rounded-2xl shadow-2xl p-3.5 z-40 space-y-2.5 animate-in fade-in duration-100">
+                    <label className="flex items-start gap-2.5 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={onlyCompatible}
+                        onChange={(e) => setOnlyCompatible(e.target.checked)}
+                        className="mt-0.5 rounded border-slate-600 bg-[#242428] text-emerald-500 focus:ring-emerald-500/40 cursor-pointer"
+                      />
+                      <div className="space-y-0.5">
+                        <span className="text-xs font-semibold text-white block">
+                          Apenas compatíveis
+                        </span>
+                        <span className="text-[11px] text-slate-400 leading-snug block">
+                          Oculta modelos que não atendem à privacidade (ZDR) ou às ferramentas ativas deste agente.
+                        </span>
+                      </div>
+                    </label>
+
+                    <div className="pt-2 border-t border-[#2b2b33] text-[11px] text-slate-400 flex items-center justify-between">
+                      <span>Compatíveis neste recorte:</span>
+                      <span className="font-mono text-emerald-300 tabular-nums">
+                        {filterResult.compatibleCountInBase} / {filterResult.baseMatchCount}
+                      </span>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={handleManualRefresh}
+                  disabled={isRefreshing}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium text-slate-300 bg-[#242428] hover:bg-[#303034] hover:text-white transition-all cursor-pointer border border-[#303034] disabled:opacity-50 shrink-0"
+                  title="Sincronizar catálogo atualizado"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin text-fuchsia-400' : ''}`} />
+                  <span className="hidden sm:inline">{isRefreshing ? 'Atualizando...' : 'Atualizar'}</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Search Input + Discreet Count */}
+          <div className="flex items-center gap-2.5 pb-2.5 shrink-0">
+            <div className="relative flex-1">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-2.5 pointer-events-none" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Buscar modelo por nome ou desenvolvedora..."
+                className="w-full bg-[#242428] border border-[#303034] focus:border-fuchsia-500/70 focus:ring-1 focus:ring-fuchsia-500/30 rounded-2xl pl-10 pr-9 py-2 text-xs text-white placeholder-slate-400 focus:outline-none transition-colors"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  className="absolute right-3 top-2 text-slate-400 hover:text-white p-0.5 cursor-pointer"
+                  aria-label="Limpar busca"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+            {!isLoading && (
+              <span className="text-[11px] font-mono tabular-nums text-slate-400 whitespace-nowrap shrink-0">
+                {filterResult.filtered.length} de {safeCatalog.length}
+              </span>
             )}
           </div>
 
-          {/* Lista Rolável de Cards dos Modelos */}
-          <div className="overflow-y-auto flex-1 space-y-2.5 pr-1 custom-scrollbar">
+          {/* Alertas Diagnósticos Compactos */}
+          {(openrouterStatus?.state === 'missing_key' ||
+            openrouterStatus?.state === 'network_error' ||
+            openrouterStatus?.state === 'rate_limit' ||
+            refreshError) && (
+            <div className="mb-2 space-y-1.5 shrink-0">
+              {openrouterStatus?.state === 'missing_key' && (
+                <div className="px-3 py-2 rounded-xl bg-amber-950/40 border border-amber-500/40 text-amber-200 text-xs flex items-center gap-2">
+                  <KeyRound className="w-4 h-4 text-amber-400 shrink-0" />
+                  <span>Chave de integração não configurada no servidor.</span>
+                </div>
+              )}
+              {(openrouterStatus?.state === 'network_error' || openrouterStatus?.state === 'rate_limit' || refreshError) && (
+                <div className="px-3 py-2 rounded-xl bg-rose-950/40 border border-rose-500/40 text-rose-200 text-xs flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                  <span>{refreshError || openrouterStatus?.message || 'Falha temporária ao listar os modelos.'}</span>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Aviso Compacto de Modelo Legado (preserva seleção manual e bloqueio seguro) */}
+          {!isLoading && legacyResolution.isLegacy && selectedModelId === safeInitialValue && (
+            <div
+              className={`mb-2 px-3 py-2 rounded-xl border text-xs flex items-center justify-between gap-3 shrink-0 ${
+                legacyResolution.isCompatibleWithAgent
+                  ? 'bg-sky-950/35 border-sky-500/40 text-sky-100'
+                  : 'bg-amber-950/40 border-amber-500/45 text-amber-100'
+              }`}
+            >
+              <div className="flex items-center gap-2 min-w-0 flex-1">
+                <AlertTriangle
+                  className={`w-3.5 h-3.5 shrink-0 ${
+                    legacyResolution.isCompatibleWithAgent ? 'text-sky-400' : 'text-amber-400'
+                  }`}
+                />
+                <span className="truncate" title={legacyResolution.guidance}>
+                  {legacyResolution.guidance}
+                </span>
+              </div>
+              {legacyResolution.isCompatibleWithAgent && legacyResolution.matchedModelId ? (
+                <button
+                  type="button"
+                  onClick={() => setSelectedModelId(legacyResolution.matchedModelId!)}
+                  className="px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-semibold transition-colors cursor-pointer shrink-0"
+                >
+                  Selecionar equivalente
+                </button>
+              ) : (
+                !onlyCompatible && (
+                  <button
+                    type="button"
+                    onClick={() => setOnlyCompatible(true)}
+                    className="px-2.5 py-1 rounded-lg bg-amber-600/80 hover:bg-amber-500 text-white text-[11px] font-semibold transition-colors cursor-pointer shrink-0"
+                  >
+                    Filtrar compatíveis
+                  </button>
+                )
+              )}
+            </div>
+          )}
+
+          {/* Nota contextual para Gratuitos / Apenas compatíveis */}
+          {!isLoading && tierFilter === 'free' && freeBreakdown && (
+            <div className="mb-2 px-3 py-2 rounded-xl bg-[#1b1b21] border border-[#2c2c34] text-[11px] text-slate-300 leading-snug shrink-0">
+              {freeBreakdown.explanation}
+            </div>
+          )}
+
+          {!isLoading &&
+            onlyCompatible &&
+            filterResult.excludedByCompatCount === 0 &&
+            filterResult.filtered.length > 0 && (
+              <div className="mb-2 px-3 py-1.5 rounded-xl bg-emerald-950/30 border border-emerald-500/30 text-[11px] text-emerald-300 shrink-0">
+                Todos os {filterResult.filtered.length} modelo(s) exibidos já atendem aos requisitos deste agente.
+              </div>
+            )}
+
+          {/* Lista Rolável de Modelos (Cards Simplificados) */}
+          <div className="overflow-y-auto flex-1 space-y-2 pr-1 custom-scrollbar">
             {isLoading ? (
               <div className="space-y-2.5 animate-in fade-in duration-150" aria-busy="true">
                 <div className="flex items-center justify-between pb-1 px-1">
-                  <span className="text-xs text-slate-400 font-medium">Consultando catálogo oficial de modelos...</span>
+                  <span className="text-xs text-slate-400 font-medium">Carregando modelos disponíveis...</span>
                   <span className="w-2.5 h-2.5 rounded-full border-2 border-fuchsia-500 border-t-transparent animate-spin" />
                 </div>
                 {Array.from({ length: 4 }).map((_, idx) => (
                   <SkeletonModelCard key={idx} theme="dark" />
                 ))}
               </div>
-            ) : filteredModels.length === 0 ? (
-              <div className="py-16 text-center text-slate-400 text-xs space-y-2 bg-[#242428]/60 rounded-2xl p-6 border border-[#303034]">
-                <p className="text-slate-300 font-medium">Nenhum modelo disponível para os filtros selecionados.</p>
-                {searchQuery && (
+            ) : filterResult.filtered.length === 0 ? (
+              <div className="py-12 text-center text-slate-400 text-xs space-y-2.5 bg-[#242428]/60 rounded-2xl p-6 border border-[#303034]">
+                <p className="text-slate-300 font-medium">
+                  {developerFilter === 'google' && selectedDeveloperOption.unavailableReason
+                    ? selectedDeveloperOption.unavailableReason
+                    : 'Nenhum modelo encontrado com os filtros aplicados.'}
+                </p>
+                {tierFilter === 'free' && onlyCompatible && (
+                  <p className="text-[11px] text-slate-400 max-w-md mx-auto">
+                    Poucos modelos gratuitos atendem simultaneamente à privacidade zero-retenção (ZDR) e à consulta de ferramentas.
+                  </p>
+                )}
+                {(searchQuery || onlyCompatible || tierFilter !== 'all' || developerFilter !== '__all__') && (
                   <button
                     type="button"
-                    onClick={() => setSearchQuery('')}
-                    className="text-fuchsia-400 hover:underline text-xs"
+                    onClick={() => {
+                      setSearchQuery('');
+                      setTierFilter('all');
+                      setDeveloperFilter('__all__');
+                      setOnlyCompatible(false);
+                    }}
+                    className="text-fuchsia-400 hover:underline text-xs cursor-pointer font-medium"
                   >
-                    Limpar busca "{searchQuery}"
+                    Restaurar filtros
                   </button>
                 )}
               </div>
             ) : (
-              filteredModels.map((model) => {
+              filterResult.filtered.map((model) => {
                 const isSelected = selectedModelId?.toLowerCase() === model.id.toLowerCase();
-                const isGoogle = model.provider === 'google';
-                const compat = evaluateModelCompatibility(model, capabilities);
-                const isDiscontinued = model.status === 'unsupported';
+                const compat = evaluateModelCompatibility(model, capabilities, privacyEvalOptions);
+                const devDisplay = normalizeDeveloperInfo(model.developerSlug, model.developer, model.id);
+                const statusBadge = compat.isCompatible
+                  ? compat.requiresSafetyRetention
+                    ? { label: 'Retenção de segurança', className: 'text-sky-300' }
+                    : { label: 'Compatível', className: 'text-emerald-400' }
+                  : compat.tier === 'safety_retention_required'
+                  ? { label: 'Requer retenção de segurança', className: 'text-amber-400' }
+                  : { label: 'Incompatível', className: 'text-amber-400' };
 
                 return (
                   <div
                     key={model.id}
                     onClick={() => setSelectedModelId(model.id)}
-                    className={`w-full p-4 rounded-2xl border transition-all flex items-center justify-between gap-4 cursor-pointer select-none text-left ${
-                      isDiscontinued
-                        ? 'bg-rose-950/20 border-rose-500/30 opacity-60 hover:bg-rose-950/30'
-                        : !compat.isCompatible
+                    className={`w-full px-4 py-3 rounded-2xl border transition-all flex items-center justify-between gap-4 cursor-pointer select-none text-left ${
+                      !compat.isCompatible
                         ? isSelected
-                          ? 'bg-amber-950/30 border-amber-500/70 shadow-[0_0_15px_rgba(245,158,11,0.2)]'
-                          : 'bg-[#242428]/80 border-amber-500/30 opacity-80 hover:bg-[#2b2b30]'
+                          ? 'bg-amber-950/25 border-amber-500/70'
+                          : 'bg-[#242428]/70 border-[#303034] opacity-80 hover:bg-[#2b2b30]'
                         : isSelected
-                        ? 'bg-[#303034] border-fuchsia-500 shadow-[0_0_15px_rgba(217,70,239,0.3)]'
+                        ? 'bg-[#303034] border-fuchsia-500 shadow-[0_0_15px_rgba(217,70,239,0.22)]'
                         : 'bg-[#242428] border-[#303034] hover:border-[#3f3f46] hover:bg-[#2b2b30]'
                     }`}
                   >
-                    {/* Left & Middle: Provider Icon + Name + Description + Technical Tags */}
-                    <div className="flex items-center gap-3.5 min-w-0 flex-1">
-                      {/* Provider Logo Box */}
-                      <div className="w-11 h-11 rounded-2xl bg-[#18181c] border border-[#303034] flex items-center justify-center shrink-0">
-                        {isGoogle ? (
-                          <GeminiLogo className="w-6 h-6" />
-                        ) : (
-                          <OpenAILogo className="w-5 h-5 text-white" />
-                        )}
-                      </div>
+                    <div className="flex items-center gap-3 min-w-0 flex-1">
+                      <DeveloperLogo
+                        developer={model.developer}
+                        developerSlug={model.developerSlug}
+                        modelId={model.id}
+                        size="md"
+                      />
 
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <span className="text-sm font-bold text-white tracking-wide">
-                            {model.displayName || model.id}
-                          </span>
-
-                          {/* Category Badge */}
-                          {model.category === 'recommended' && !isDiscontinued && (
-                            <span className="px-2 py-0.5 text-[10px] font-semibold rounded-full bg-fuchsia-500/20 text-fuchsia-300 border border-fuchsia-500/40 inline-flex items-center gap-1">
-                              <Sparkles className="w-2.5 h-2.5 text-fuchsia-400" />
-                              Recomendado
-                            </span>
-                          )}
-
-                          {/* Technical Tags */}
-                          {model.supportsTools === true && (
-                            <span className="px-1.5 py-0.5 text-[10px] font-medium rounded bg-purple-500/10 text-purple-300 border border-purple-500/20">
-                              Ferramentas
-                            </span>
-                          )}
-                          {model.supportsVision && (
-                            <span className="px-1.5 py-0.5 text-[10px] font-medium rounded bg-sky-500/10 text-sky-300 border border-sky-500/20">
-                              Visão
-                            </span>
-                          )}
-                          {model.supportsPdfReading && (
-                            <span className="px-1.5 py-0.5 text-[10px] font-medium rounded bg-emerald-500/10 text-emerald-300 border border-emerald-500/20">
-                              PDFs
-                            </span>
-                          )}
-
-                          {/* Compatibility Badge */}
-                          {isDiscontinued ? (
-                            <span className="px-2 py-0.5 text-[10px] font-bold rounded-full bg-rose-500/20 text-rose-300 border border-rose-500/40 inline-flex items-center gap-1">
-                              <AlertTriangle className="w-3 h-3 text-rose-400" />
-                              Descontinuado
-                            </span>
-                          ) : !compat.isCompatible ? (
-                            <span
-                              className="px-2 py-0.5 text-[10px] font-bold rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 inline-flex items-center gap-1"
-                              title={compat.reason}
-                            >
-                              <AlertTriangle className="w-3 h-3 text-amber-400" />
-                              Incompatível
-                            </span>
-                          ) : (
-                            <span className="px-2 py-0.5 text-[10px] font-semibold rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 inline-flex items-center gap-1">
-                              <Check className="w-3 h-3 text-emerald-400" />
-                              Compatível
-                            </span>
-                          )}
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="text-sm font-bold text-white tracking-wide truncate">
+                          {model.displayName || model.id}
                         </div>
-                        <p className="text-xs text-slate-400 mt-0.5 line-clamp-1 leading-relaxed">
-                          {isDiscontinued ? (
-                            <span className="text-rose-300/90 font-medium">Modelo descontinuado ou bloqueado no provedor oficial.</span>
-                          ) : !compat.isCompatible ? (
-                            <span className="text-amber-300/90 font-medium">{compat.reason}</span>
-                          ) : (
-                            model.description || 'Modelo de inteligência artificial homologado pela plataforma.'
-                          )}
-                        </p>
+
+                        <div className="text-xs text-slate-400 flex items-center flex-wrap gap-x-1.5 gap-y-0.5 tabular-nums">
+                          <span className="text-slate-200 font-medium">{devDisplay.shortLabel}</span>
+                          <span className="text-slate-600">·</span>
+                          <span className={model.isFree ? 'text-emerald-400 font-medium' : 'text-slate-300'}>
+                            {model.isFree ? 'Gratuito' : `Pago · ${formatCardPricingSummary(model)}`}
+                          </span>
+                        </div>
+
+                        {!compat.isCompatible && compat.reason && (
+                          <p className="text-[11px] text-amber-300/90 leading-snug line-clamp-1">
+                            {compat.reason}
+                          </p>
+                        )}
                       </div>
                     </div>
 
-                    {/* Right: "Ver custo" button + Radio */}
+                    {/* Direita: Indicador de compatibilidade + Ver custo + Seleção */}
                     <div className="flex items-center gap-3 shrink-0">
+                      <span className={`text-[11px] font-semibold hidden sm:inline ${statusBadge.className}`}>
+                        {statusBadge.label}
+                      </span>
+
                       <button
                         type="button"
                         onClick={(e) => {
@@ -635,13 +1253,12 @@ const ModelModalContent: React.FC<ModelModalProps> = ({
                           setCostModalModel(model);
                         }}
                         className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#303034] hover:bg-[#38383e] border border-[#3f3f46] text-slate-300 hover:text-white text-xs font-medium transition-colors cursor-pointer"
-                        title="Ver especificações e consumo de tokens deste modelo"
+                        title="Ver ID técnico, contexto, custos e capacidades"
                       >
                         <Database className="w-3.5 h-3.5 text-slate-400" />
                         <span>Ver custo</span>
                       </button>
 
-                      {/* Radio Selector */}
                       <div
                         className={`w-5 h-5 rounded-full flex items-center justify-center border transition-all ${
                           isSelected
@@ -654,9 +1271,7 @@ const ModelModalContent: React.FC<ModelModalProps> = ({
                         {isSelected && (
                           <div
                             className={`w-2.5 h-2.5 rounded-full ${
-                              !compat.isCompatible
-                                ? 'bg-amber-500 shadow-[0_0_8px_#f59e0b]'
-                                : 'bg-fuchsia-500 shadow-[0_0_8px_#d946ef]'
+                              !compat.isCompatible ? 'bg-amber-500' : 'bg-fuchsia-500'
                             }`}
                           />
                         )}
@@ -669,123 +1284,220 @@ const ModelModalContent: React.FC<ModelModalProps> = ({
           </div>
 
           {/* Footer Fixo */}
-          <div className="border-t border-[#242428] pt-4 mt-3 flex items-center justify-between gap-3 shrink-0">
-            {/* Left: Modelo Selecionado Pill */}
+          <div className="border-t border-[#242428] pt-3.5 mt-3 flex items-center justify-between gap-3 flex-wrap shrink-0">
             <div className="flex items-center gap-2 min-w-0">
               <span className="text-xs text-slate-400 font-medium whitespace-nowrap">
                 Modelo selecionado:
               </span>
               <span
-                className={`px-3 py-1 rounded-xl border text-xs font-mono font-semibold truncate max-w-[220px] ${
-                  (() => {
-                    const selObj = safeCatalog.find((m) => m && String(m.id).toLowerCase() === selectedModelId.toLowerCase());
-                    const compat = selObj ? evaluateModelCompatibility(selObj, capabilities) : { isCompatible: true };
-                    return !compat.isCompatible
-                      ? 'bg-amber-950/60 border-amber-500/60 text-amber-300'
-                      : 'bg-[#221c32] border-fuchsia-500/50 text-white';
-                  })()
+                className={`px-3 py-1 rounded-xl border text-xs font-medium truncate max-w-[280px] ${
+                  !selectedModelCompatibility.isCompatible && selectedModelId
+                    ? 'bg-amber-950/60 border-amber-500/60 text-amber-300'
+                    : 'bg-[#221c32] border-fuchsia-500/50 text-white'
                 }`}
               >
-                {selectedModelDisplayName}
+                {selectedModelObj?.displayName || selectedModelId || 'Nenhum'}
               </span>
             </div>
 
-            {/* Right: Cancelar e Salvar Modelo */}
             <div className="flex items-center gap-3 shrink-0">
               <button
                 type="button"
                 onClick={onClose}
-                className="px-6 py-2.5 rounded-xl text-xs font-medium text-slate-300 hover:text-white bg-[#242428] hover:bg-[#303034] border border-[#303034] transition-colors cursor-pointer"
+                className="px-6 py-2 rounded-xl text-xs font-medium text-slate-300 hover:text-white bg-[#242428] hover:bg-[#303034] border border-[#303034] transition-colors cursor-pointer"
               >
                 Cancelar
               </button>
-              {(() => {
-                const selObj = safeCatalog.find((m) => m && String(m.id).toLowerCase() === selectedModelId.toLowerCase());
-                const compat = selObj ? evaluateModelCompatibility(selObj, capabilities) : { isCompatible: true };
-                return (
-                  <button
-                    type="button"
-                    disabled={!compat.isCompatible}
-                    onClick={handleSave}
-                    className={`px-6 py-2.5 rounded-xl text-xs font-bold text-white transition-all shadow-lg flex items-center gap-2 ${
-                      !compat.isCompatible
-                        ? 'bg-slate-700 opacity-50 cursor-not-allowed shadow-none'
-                        : 'bg-gradient-to-r from-purple-600 to-fuchsia-600 hover:from-purple-700 hover:to-fuchsia-700 shadow-purple-500/25 cursor-pointer'
-                    }`}
-                  >
-                    <Check className="w-4 h-4 stroke-[3]" />
-                    <span>Salvar Modelo</span>
-                  </button>
-                );
-              })()}
+              <button
+                type="button"
+                disabled={!selectedModelId || !selectedModelCompatibility.isCompatible}
+                onClick={handleSave}
+                className={`px-6 py-2 rounded-xl text-xs font-bold text-white transition-all shadow-lg flex items-center gap-2 ${
+                  !selectedModelId || !selectedModelCompatibility.isCompatible
+                    ? 'bg-slate-700 opacity-50 cursor-not-allowed shadow-none'
+                    : 'bg-gradient-to-r from-purple-600 to-fuchsia-600 hover:from-purple-700 hover:to-fuchsia-700 shadow-purple-500/25 cursor-pointer'
+                }`}
+              >
+                <Check className="w-4 h-4 stroke-[3]" />
+                <span>Salvar Modelo</span>
+              </button>
             </div>
           </div>
         </div>
       </div>
 
-      {/* Popover / Modal Informativo "Ver Custo" */}
-      {costModalModel && (
-        <div
-          className="fixed inset-0 z-60 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-in fade-in duration-100"
-          onClick={() => setCostModalModel(null)}
-        >
+      {/* Modal de Detalhes Técnicos e Custo ("Ver custo") */}
+      {costModalModel && (() => {
+        const auditoriaSummary = formatAuditoriaPdfSummary(costModalModel);
+        const costPrivacyTier = getModelPrivacyTier(costModalModel);
+        const costCompat = evaluateModelCompatibility(costModalModel, capabilities, privacyEvalOptions);
+        const isModelAvailable = costCompat.isCompatible;
+
+        return (
           <div
-            className="w-full max-w-sm bg-[#242428] border border-[#303034] rounded-3xl p-6 shadow-2xl space-y-4"
-            onClick={(e) => e.stopPropagation()}
+            className="fixed inset-0 z-60 dark flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-in fade-in duration-100"
+            onClick={() => setCostModalModel(null)}
           >
-            <div className="flex items-center justify-between border-b border-[#242428] pb-3">
-              <div className="flex items-center gap-2.5">
-                <div className="w-8 h-8 rounded-xl bg-fuchsia-500/10 border border-fuchsia-500/30 flex items-center justify-center text-fuchsia-400">
-                  <Coins className="w-4 h-4" />
+            <div
+              className="w-full max-w-lg bg-[#242428] border border-[#303034] rounded-3xl p-6 shadow-2xl space-y-4"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between border-b border-[#303034] pb-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  <DeveloperLogo
+                    developer={costModalModel.developer}
+                    developerSlug={costModalModel.developerSlug}
+                    modelId={costModalModel.id}
+                    size="md"
+                  />
+                  <div className="min-w-0">
+                    <h4 className="text-sm font-bold text-white truncate">
+                      Custos e Especificações do Modelo
+                    </h4>
+                    <span className="text-xs text-fuchsia-300 font-medium truncate block">
+                      {costModalModel.displayName || costModalModel.id}
+                    </span>
+                  </div>
                 </div>
-                <div>
-                  <h4 className="text-sm font-bold text-white">Especificações & Custo</h4>
-                  <span className="text-[11px] font-mono text-fuchsia-300">{costModalModel.displayName || costModalModel.id}</span>
+                <button
+                  type="button"
+                  onClick={() => setCostModalModel(null)}
+                  className="p-1 rounded-lg text-slate-400 hover:text-white cursor-pointer"
+                  aria-label="Fechar detalhes"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="space-y-2 text-xs font-mono tabular-nums">
+                <div className="flex items-center justify-between gap-3 py-1.5 border-b border-slate-800">
+                  <span className="text-slate-300 font-sans inline-flex items-center gap-1.5">
+                    <span>Desenvolvedora</span>
+                    <InfoTooltip {...COST_SPEC_TOOLTIPS.developer} theme="dark" />
+                  </span>
+                  <span className="text-white font-sans font-medium">{costModalModel.developer}</span>
+                </div>
+
+                <div className="flex items-center justify-between gap-3 py-1.5 border-b border-slate-800">
+                  <span className="text-slate-300 font-sans">ID Canônico</span>
+                  <span className="text-slate-400 text-[11px] truncate max-w-[240px]">{costModalModel.id}</span>
+                </div>
+
+                <div className="flex items-center justify-between gap-3 py-1.5 border-b border-slate-800">
+                  <span className="text-slate-300 font-sans inline-flex items-center gap-1.5">
+                    <span>Cobrança por tokens</span>
+                    <InfoTooltip {...COST_SPEC_TOOLTIPS.tokens} theme="dark" />
+                  </span>
+                  <span className={costModalModel.isFree ? 'text-emerald-400 font-sans font-semibold' : 'text-white font-sans'}>
+                    {costModalModel.isFree ? 'Gratuito (sem custo por uso)' : 'Pago conforme uso de tokens'}
+                  </span>
+                </div>
+
+                <div className="flex items-center justify-between gap-3 py-1.5 border-b border-slate-800">
+                  <span className="text-slate-300 font-sans inline-flex items-center gap-1.5">
+                    <span>Preço de entrada (leitura)</span>
+                    <InfoTooltip {...COST_SPEC_TOOLTIPS.inputPrice} theme="dark" />
+                  </span>
+                  <span className="text-white">
+                    {formatPricePerMillion(costModalModel.pricing?.inputPerMillionUsd, costModalModel.isFree)}
+                  </span>
+                </div>
+
+                <div className="flex items-center justify-between gap-3 py-1.5 border-b border-slate-800">
+                  <span className="text-slate-300 font-sans inline-flex items-center gap-1.5">
+                    <span>Preço de saída (resposta)</span>
+                    <InfoTooltip {...COST_SPEC_TOOLTIPS.outputPrice} theme="dark" />
+                  </span>
+                  <span className="text-white">
+                    {formatPricePerMillion(costModalModel.pricing?.outputPerMillionUsd, costModalModel.isFree)}
+                  </span>
+                </div>
+
+                <div className="flex items-center justify-between gap-3 py-1.5 border-b border-slate-800">
+                  <span className="text-slate-300 font-sans inline-flex items-center gap-1.5">
+                    <span>Janela de contexto</span>
+                    <InfoTooltip {...COST_SPEC_TOOLTIPS.contextWindow} theme="dark" />
+                  </span>
+                  <span className="text-slate-200">
+                    {costModalModel.contextWindow
+                      ? `${costModalModel.contextWindow.toLocaleString('pt-BR')} tokens`
+                      : 'N/D'}
+                  </span>
+                </div>
+
+                <div className="flex items-center justify-between gap-3 py-1.5 border-b border-slate-800">
+                  <span className="text-slate-300 font-sans inline-flex items-center gap-1.5">
+                    <span>Consulta dados e ferramentas</span>
+                    <InfoTooltip {...COST_SPEC_TOOLTIPS.dataTools} theme="dark" />
+                  </span>
+                  <span className={costModalModel.supportsTools ? 'text-emerald-400 font-sans font-medium' : 'text-amber-400 font-sans'}>
+                    {costModalModel.supportsTools ? 'Sim' : 'Não'}
+                  </span>
+                </div>
+
+                <div className="flex items-start justify-between gap-3 py-1.5 border-b border-slate-800">
+                  <span className="text-slate-300 font-sans inline-flex items-center gap-1.5 shrink-0">
+                    <span>Compatibilidade com Auditoria</span>
+                    <InfoTooltip {...COST_SPEC_TOOLTIPS.auditoriaDocs} theme="dark" />
+                  </span>
+                  <span className={`font-sans text-right ${auditoriaSummary.positive ? 'text-emerald-400' : 'text-amber-400'}`}>
+                    {auditoriaSummary.label}
+                  </span>
+                </div>
+
+                <div className="flex items-center justify-between gap-3 py-1.5 border-b border-slate-800">
+                  <span className="text-slate-300 font-sans inline-flex items-center gap-1.5">
+                    <span>Privacidade dos dados</span>
+                    <InfoTooltip {...COST_SPEC_TOOLTIPS.privacyZdr} theme="dark" />
+                  </span>
+                  <span
+                    className={`font-sans text-right ${
+                      costPrivacyTier === 'max_privacy_compatible'
+                        ? 'text-emerald-400 font-medium'
+                        : costPrivacyTier === 'safety_retention_required'
+                        ? 'text-amber-300 font-medium'
+                        : 'text-rose-400'
+                    }`}
+                  >
+                    {costPrivacyTier === 'max_privacy_compatible'
+                      ? 'Zero retenção (ZDR)'
+                      : costPrivacyTier === 'safety_retention_required'
+                      ? 'Retenção temporária de segurança (sem treinamento)'
+                      : 'Não garantida'}
+                  </span>
+                </div>
+
+                <div className="flex items-center justify-between gap-3 py-1.5 border-b border-slate-800">
+                  <span className="text-slate-300 font-sans inline-flex items-center gap-1.5">
+                    <span>Disponibilidade</span>
+                    <InfoTooltip {...COST_SPEC_TOOLTIPS.availability} theme="dark" />
+                  </span>
+                  <span className={isModelAvailable ? 'text-emerald-400 font-sans font-medium' : 'text-amber-400 font-sans'}>
+                    {isModelAvailable
+                      ? 'Disponível na conta'
+                      : costPrivacyTier === 'safety_retention_required'
+                      ? 'Aguardando autorização/retenção'
+                      : 'Indisponível para este uso'}
+                  </span>
+                </div>
+
+                <div className="p-3 bg-[#141418] rounded-xl border border-slate-800 text-[11px] font-sans text-slate-300 leading-relaxed flex items-start gap-2">
+                  <Coins className="w-4 h-4 text-fuchsia-400 shrink-0 mt-0.5" />
+                  <span>{auditoriaSummary.detail}</span>
                 </div>
               </div>
+
               <button
                 type="button"
                 onClick={() => setCostModalModel(null)}
-                className="p-1 rounded-lg text-slate-400 hover:text-white"
+                className="w-full py-2.5 rounded-xl bg-[#303034] hover:bg-[#3f3f46] text-white text-xs font-semibold transition-colors cursor-pointer"
               >
-                <X className="w-4 h-4" />
+                Entendido
               </button>
             </div>
-
-            <div className="space-y-3 text-xs">
-              <div className="flex justify-between py-1.5 border-b border-slate-800">
-                <span className="text-slate-400">Provedor:</span>
-                <span className="text-white font-medium capitalize">{costModalModel.provider}</span>
-              </div>
-              <div className="flex justify-between py-1.5 border-b border-slate-800">
-                <span className="text-slate-400">ID Oficial da API:</span>
-                <span className="text-slate-200 font-mono text-[11px]">{costModalModel.id}</span>
-              </div>
-              <div className="flex justify-between py-1.5 border-b border-slate-800">
-                <span className="text-slate-400">Suporte a Ferramentas:</span>
-                <span className="text-emerald-400 font-medium">
-                  {costModalModel.supportsTools === true ? 'Sim (Habilitado)' : 'Não'}
-                </span>
-              </div>
-              <div className="flex justify-between py-1.5 border-b border-slate-800">
-                <span className="text-slate-400">Status Operacional:</span>
-                <span className="text-sky-400 font-medium capitalize">{costModalModel.status}</span>
-              </div>
-              <div className="p-3 bg-[#141418] rounded-xl border border-slate-800 text-[11px] text-slate-400 leading-relaxed">
-                As cobranças de uso são faturadas diretamente na conta da sua chave de API junto ao provedor oficial ({costModalModel.provider === 'openai' ? 'OpenAI' : 'Google Gemini'}).
-              </div>
-            </div>
-
-            <button
-              type="button"
-              onClick={() => setCostModalModel(null)}
-              className="w-full py-2.5 rounded-xl bg-[#242428] hover:bg-[#303034] text-white text-xs font-semibold transition-colors cursor-pointer"
-            >
-              Entendido
-            </button>
           </div>
-        </div>
-      )}
+        );
+      })()}
     </div>
   );
 };

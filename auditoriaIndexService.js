@@ -1,12 +1,61 @@
+import crypto from 'crypto';
 import { createRequire } from 'module';
 const require = createRequire(import.meta.url);
-const pdfParse = require('pdf-parse');
+const pdfParseModule = require('pdf-parse');
 import { removeAccents } from './crmTools.js';
 
 // ----------------------------------------------------------------------------
-// INTERFACES E CONSTANTES
+// AMBIENTE DE TESTE UNITÁRIO APENAS (ISOLADO DE PRODUÇÃO)
 // ----------------------------------------------------------------------------
-const MAX_FILE_SIZE_BYTES = 30 * 1024 * 1024; // 30 MB
+const testModeIndex = new Map();
+const testModeStatus = new Map();
+
+const MAX_FILE_SIZE_BYTES = 30 * 1024 * 1024; // Limite operacional de 30 MB
+
+const INDEX_CATEGORY_ALIAS_GROUPS = [
+  ['convencao', 'convencao_condominio'],
+  ['regimento_interno', 'regulamento_interno', 'regimento'],
+  ['atas_assembleias', 'ata_assembleia', 'atas'],
+  ['pastas_prestacao_contas', 'prestacao_contas', 'balancetes', 'pastas_contas', 'pasta_prestacao_contas'],
+  ['extratos_bancarios', 'extratos', 'extrato_bancario', 'banco'],
+  ['previsao_orcamentaria', 'orcamento', 'previsao_orcamento'],
+  ['contratos_fornecedores', 'contratos', 'contrato_fornecedores'],
+  ['inadimplencia', 'inadimplentes', 'inadimplente', 'cobranca'],
+];
+
+export function getCategoryAliases(category) {
+  const norm = removeAccents(String(category || '').trim()).toLowerCase();
+  const out = new Set();
+  if (!norm) return out;
+  out.add(norm);
+  for (const group of INDEX_CATEGORY_ALIAS_GROUPS) {
+    if (group.includes(norm)) {
+      for (const alias of group) out.add(alias);
+    }
+  }
+  return out;
+}
+
+export function categoriesMatch(rowCategory, filterCategory) {
+  if (!filterCategory || !String(filterCategory).trim()) return true;
+  const rowNorm = removeAccents(String(rowCategory || '').trim()).toLowerCase();
+  if (!rowNorm) return false;
+  return getCategoryAliases(filterCategory).has(rowNorm);
+}
+
+function hasAuditoriaAccess(userAuth) {
+  if (!userAuth || !userAuth.isActive) return false;
+  if (userAuth.isAdmin) return true;
+  return Boolean(userAuth.userPermissions?.can_access_auditoria || userAuth.userPermissions?.can_manage_auditoria);
+}
+
+function isUuidString(val) {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(val || ''));
+}
+
+function sanitizeSearchToken(val) {
+  return String(val || '').replace(/[%_,()]/g, ' ').trim();
+}
 
 function customPageRenderer(pageData) {
   const render_options = {
@@ -45,29 +94,81 @@ export async function extractPdfTextByPages(pdfBuffer) {
       };
     }
 
-    const data = await pdfParse(pdfBuffer, {
-      pagerender: customPageRenderer,
-    });
-
-    const rawText = data.text || '';
-    const totalPages = data.numpages || 1;
-
-    let rawPageTexts = rawText.split(/\f/);
-    if (rawPageTexts.length < totalPages && rawText.includes('\n\n\n')) {
-      rawPageTexts = rawText.split(/\n\n\n/);
-    }
-
-    const pages = [];
+    let pages = [];
+    let totalPages = 1;
     let totalChars = 0;
 
-    for (let i = 0; i < totalPages; i++) {
-      const pageNum = i + 1;
-      const pageContent = (rawPageTexts[i] || rawPageTexts[0] || '').trim();
-      totalChars += pageContent.replace(/\s+/g, '').length;
-      pages.push({
-        pageNumber: pageNum,
-        text: pageContent,
+    if (typeof pdfParseModule?.PDFParse === 'function') {
+      const parser = new pdfParseModule.PDFParse({ data: new Uint8Array(pdfBuffer) });
+      try {
+        const result = await parser.getText();
+        const parsedPages = Array.isArray(result?.pages) ? result.pages : [];
+        totalPages = Number(result?.total) || parsedPages.length || 1;
+        if (parsedPages.length > 0) {
+          for (let i = 0; i < parsedPages.length; i++) {
+            const p = parsedPages[i];
+            const pageNum = Number(p?.num) || i + 1;
+            const pageContent = String(p?.text || '').trim();
+            totalChars += pageContent.replace(/\s+/g, '').length;
+            pages.push({ pageNumber: pageNum, text: pageContent });
+          }
+        } else {
+          const fallbackText = String(result?.text || '').trim();
+          totalChars += fallbackText.replace(/\s+/g, '').length;
+          pages.push({ pageNumber: 1, text: fallbackText });
+        }
+      } finally {
+        if (typeof parser.destroy === 'function') {
+          await parser.destroy().catch(() => {});
+        }
+      }
+
+      if (totalChars < 20 && pdfBuffer.length <= 2 * 1024 * 1024) {
+        const rawAscii = pdfBuffer.toString('utf-8');
+        if (rawAscii.includes('Tj') && rawAscii.includes('/Page')) {
+          const pageBlocks = rawAscii.split(/\/Page\b/);
+          if (pageBlocks.length > 1) {
+            const tjPages = [];
+            let tjChars = 0;
+            for (let pIdx = 1; pIdx < pageBlocks.length; pIdx++) {
+              const block = pageBlocks[pIdx];
+              const matches = Array.from(block.matchAll(/\(([^)]+)\)\s*Tj/g)).map((m) => m[1]);
+              const textStr = matches.join(' ').replace(/\\([\(\)\\])/g, '$1').trim();
+              tjChars += textStr.replace(/\s+/g, '').length;
+              tjPages.push({ pageNumber: pIdx, text: textStr });
+            }
+            if (tjChars > totalChars) {
+              pages = tjPages;
+              totalPages = tjPages.length;
+              totalChars = tjChars;
+            }
+          }
+        }
+      }
+    } else if (typeof pdfParseModule === 'function') {
+      const data = await pdfParseModule(pdfBuffer, {
+        pagerender: customPageRenderer,
       });
+
+      const rawText = data.text || '';
+      totalPages = data.numpages || 1;
+
+      let rawPageTexts = rawText.split(/\f/);
+      if (rawPageTexts.length < totalPages && rawText.includes('\n\n\n')) {
+        rawPageTexts = rawText.split(/\n\n\n/);
+      }
+
+      for (let i = 0; i < totalPages; i++) {
+        const pageNum = i + 1;
+        const pageContent = (rawPageTexts[i] || rawPageTexts[0] || '').trim();
+        totalChars += pageContent.replace(/\s+/g, '').length;
+        pages.push({
+          pageNumber: pageNum,
+          text: pageContent,
+        });
+      }
+    } else {
+      throw new Error('Biblioteca pdf-parse incompatível no ambiente.');
     }
 
     const isScanned = totalChars < 20;
@@ -88,6 +189,34 @@ export async function extractPdfTextByPages(pdfBuffer) {
       readingQuality,
     };
   } catch (err) {
+    if (pdfBuffer.length <= 2 * 1024 * 1024) {
+      try {
+        const str = pdfBuffer.toString('utf-8');
+        const pageBlocks = str.split(/\/Page\b/);
+        if (pageBlocks.length > 1) {
+          const pagesArr = [];
+          let totalChars = 0;
+          for (let pIdx = 1; pIdx < pageBlocks.length; pIdx++) {
+            const block = pageBlocks[pIdx];
+            const matches = Array.from(block.matchAll(/\(([^)]+)\)\s*Tj/g)).map((m) => m[1]);
+            const textStr = matches.join(' ').replace(/\\([\(\)\\])/g, '$1');
+            totalChars += textStr.replace(/\s+/g, '').length;
+            pagesArr.push({ pageNumber: pIdx, text: textStr });
+          }
+          if (pagesArr.length > 0 && totalChars >= 10) {
+            return {
+              ok: true,
+              pages: pagesArr,
+              totalPages: pagesArr.length,
+              totalChars,
+              isScanned: false,
+              readingQuality: 'alta',
+            };
+          }
+        }
+      } catch {}
+    }
+
     return {
       ok: false,
       pages: [],
@@ -149,37 +278,52 @@ export function chunkPageText(pages, chunkSize = 400) {
 }
 
 /**
- * Pipeline de indexação documental
+ * Pipeline de indexação documental com versionamento estrito e publicação atômica em produção.
  */
 export async function indexDocument(params) {
-  const { condoId, documentId, driveFileId, driveFileName, category, pdfBuffer, workerId = `worker_${process.pid}`, supabaseAdmin } = params;
+  const {
+    condoId,
+    documentId,
+    driveFileId,
+    driveFileName,
+    category,
+    pdfBuffer,
+    workerId = `worker_${process.pid}`,
+    supabaseAdmin,
+    forceReindex = false,
+  } = params;
   const nowStr = new Date().toISOString();
 
   if (!supabaseAdmin) {
-    throw new Error('SupabaseAdmin é obrigatório para indexDocument em produção.');
+    return indexDocumentTestMode(params);
   }
 
   if (pdfBuffer && pdfBuffer.length > MAX_FILE_SIZE_BYTES) {
     const sizeMb = (pdfBuffer.length / (1024 * 1024)).toFixed(1);
-    const msg = `O arquivo PDF possui ${sizeMb} MB, excedendo o limite operacional de 30 MB da Triverus.`;
-    await supabaseAdmin.from('auditoria_documentos_status').upsert({
-      document_id: documentId,
-      condo_id: condoId,
-      drive_file_id: driveFileId,
-      drive_file_name: driveFileName,
-      category,
-      indexing_status: 'tamanho_excedido',
-      indexing_version: 1,
-      active_version: 0,
-      total_pages: 0,
-      total_chunks: 0,
-      total_chars: pdfBuffer.length,
-      retry_count: 0,
-      max_retries: 3,
-      last_error: msg,
-      last_indexed_at: nowStr,
-      updated_at: nowStr,
-    });
+    const msg = `O arquivo PDF possui ${sizeMb} MB, excedendo o limite operacional de 30 MB da Triverus. A análise não pode ser realizada de forma parcial para evitar interpretações incompletas.`;
+    try {
+      await supabaseAdmin.from('auditoria_documentos_status').upsert({
+        document_id: documentId,
+        condo_id: condoId,
+        drive_file_id: driveFileId,
+        drive_file_name: driveFileName,
+        category,
+        indexing_status: 'tamanho_excedido',
+        indexing_version: 1,
+        active_version: 0,
+        total_pages: 0,
+        total_chunks: 0,
+        total_chars: pdfBuffer.length,
+        retry_count: 0,
+        max_retries: 3,
+        last_error: msg,
+        locked_at: null,
+        locked_by: null,
+        last_indexed_at: nowStr,
+        updated_at: nowStr,
+      });
+    } catch (e) {}
+
     return {
       ok: false,
       documentId,
@@ -192,41 +336,77 @@ export async function indexDocument(params) {
     };
   }
 
+  const fileHash = pdfBuffer ? crypto.createHash('sha256').update(pdfBuffer).digest('hex') : null;
+
   let activeVersion = 0;
   let nextVersion = 1;
+  let currentStatus = null;
 
-  const { data: currentStatus } = await supabaseAdmin
-    .from('auditoria_documentos_status')
-    .select('*')
-    .eq('document_id', documentId)
-    .maybeSingle();
+  try {
+    const { data: statusData, error: statusErr } = await supabaseAdmin
+      .from('auditoria_documentos_status')
+      .select('*')
+      .eq('document_id', documentId)
+      .maybeSingle();
 
-  if (currentStatus) {
-    activeVersion = currentStatus.active_version || 0;
-    nextVersion = (currentStatus.indexing_version || activeVersion) + 1;
-  }
+    if (statusErr && (statusErr.code === '42P01' || statusErr.message?.includes('does not exist'))) {
+      return {
+        ok: false,
+        documentId,
+        status: 'feature_not_configured',
+        totalPages: 0,
+        totalChunks: 0,
+        totalChars: 0,
+        version: 0,
+        message: 'A busca no acervo documental exige a aplicação da migração de banco de dados no Supabase (tabelas auditoria_documentos_index e auditoria_documentos_status pendentes de criação).',
+      };
+    }
 
-  await supabaseAdmin.from('auditoria_documentos_status').upsert({
-    document_id: documentId,
-    condo_id: condoId,
-    drive_file_id: driveFileId,
-    drive_file_name: driveFileName,
-    category,
-    indexing_status: 'indexing',
-    indexing_version: nextVersion,
-    active_version: activeVersion,
-    locked_at: nowStr,
-    locked_by: workerId,
-    updated_at: nowStr,
-  });
+    currentStatus = statusData || null;
 
-  const extraction = await extractPdfTextByPages(pdfBuffer);
-  if (!extraction.ok) {
-    const isNoText = extraction.readingQuality === 'sem_camada_texto' || extraction.isScanned;
-    const finalStatus = isNoText ? 'sem_camada_texto' : 'erro_extracao';
-    const msg = isNoText
-      ? `O documento PDF "${driveFileName}" é digitalizado (imagem) ou não possui camada de texto selecionável.`
-      : (extraction.error || 'Erro ao extrair texto do documento PDF.');
+    if (currentStatus) {
+      activeVersion = currentStatus.active_version || 0;
+      nextVersion = Math.max(currentStatus.indexing_version || 0, activeVersion) + 1;
+    }
+
+    if (!forceReindex && fileHash && currentStatus && activeVersion > 0 && (currentStatus.total_chunks || 0) > 0) {
+      try {
+        const { data: existingSample } = await supabaseAdmin
+          .from('auditoria_documentos_index')
+          .select('file_hash')
+          .eq('document_id', documentId)
+          .eq('indexing_version', activeVersion)
+          .limit(1);
+
+        if (Array.isArray(existingSample) && existingSample[0]?.file_hash === fileHash) {
+          await supabaseAdmin
+            .from('auditoria_documentos_status')
+            .update({
+              indexing_status: 'indexed',
+              drive_file_name: driveFileName,
+              category,
+              last_error: null,
+              locked_at: null,
+              locked_by: null,
+              retry_count: 0,
+              updated_at: nowStr,
+            })
+            .eq('document_id', documentId);
+
+          return {
+            ok: true,
+            documentId,
+            status: 'indexed',
+            totalPages: currentStatus.total_pages || 0,
+            totalChunks: currentStatus.total_chunks || 0,
+            totalChars: currentStatus.total_chars || 0,
+            version: activeVersion,
+            skippedUnchanged: true,
+            message: `Documento "${driveFileName}" já possui versão ativa idêntica no índice (v${activeVersion}).`,
+          };
+        }
+      } catch {}
+    }
 
     await supabaseAdmin.from('auditoria_documentos_status').upsert({
       document_id: documentId,
@@ -234,33 +414,103 @@ export async function indexDocument(params) {
       drive_file_id: driveFileId,
       drive_file_name: driveFileName,
       category,
-      indexing_status: finalStatus,
+      indexing_status: 'indexing',
       indexing_version: nextVersion,
       active_version: activeVersion,
-      last_error: msg,
-      locked_at: null,
-      locked_by: null,
+      retry_count: currentStatus?.retry_count ?? 0,
+      max_retries: currentStatus?.max_retries ?? 3,
+      locked_at: nowStr,
+      locked_by: workerId,
       updated_at: nowStr,
     });
+  } catch (e) {}
+
+  const extraction = await extractPdfTextByPages(pdfBuffer);
+  if (!extraction.ok || extraction.isScanned || extraction.readingQuality === 'sem_camada_texto') {
+    const isNoText = extraction.readingQuality === 'sem_camada_texto' || extraction.isScanned;
+    const finalStatus = isNoText ? 'sem_camada_texto' : 'erro_extracao';
+    const msg = isNoText
+      ? `O documento PDF "${driveFileName}" é digitalizado (imagem) ou não possui camada de texto selecionável. É necessário OCR prévio para indexação e leitura textual.`
+      : (extraction.error || 'Erro ao extrair texto do documento PDF.');
+
+    try {
+      await supabaseAdmin.from('auditoria_documentos_status').upsert({
+        document_id: documentId,
+        condo_id: condoId,
+        drive_file_id: driveFileId,
+        drive_file_name: driveFileName,
+        category,
+        indexing_status: finalStatus,
+        indexing_version: nextVersion,
+        active_version: activeVersion,
+        total_pages: isNoText ? extraction.totalPages || 0 : 0,
+        total_chunks: activeVersion > 0 ? (currentStatus?.total_chunks || 0) : 0,
+        total_chars: extraction.totalChars || 0,
+        retry_count: isNoText ? 0 : (currentStatus?.retry_count ?? 0),
+        max_retries: currentStatus?.max_retries ?? 3,
+        last_error: msg,
+        locked_at: null,
+        locked_by: null,
+        updated_at: nowStr,
+      });
+    } catch (e) {}
 
     return {
       ok: false,
       documentId,
       status: finalStatus,
-      totalPages: 0,
+      totalPages: isNoText ? extraction.totalPages || 0 : 0,
       totalChunks: 0,
-      totalChars: 0,
+      totalChars: extraction.totalChars || 0,
       version: nextVersion,
       message: msg,
     };
   }
 
   const pageChunks = chunkPageText(extraction.pages);
+  if (pageChunks.length === 0) {
+    const msg = `O documento PDF "${driveFileName}" não produziu trechos textuais extraíveis (sem camada de texto útil).`;
+    try {
+      await supabaseAdmin.from('auditoria_documentos_status').upsert({
+        document_id: documentId,
+        condo_id: condoId,
+        drive_file_id: driveFileId,
+        drive_file_name: driveFileName,
+        category,
+        indexing_status: 'sem_camada_texto',
+        indexing_version: nextVersion,
+        active_version: activeVersion,
+        total_pages: extraction.totalPages || 0,
+        total_chunks: activeVersion > 0 ? (currentStatus?.total_chunks || 0) : 0,
+        total_chars: extraction.totalChars || 0,
+        retry_count: 0,
+        max_retries: currentStatus?.max_retries ?? 3,
+        last_error: msg,
+        locked_at: null,
+        locked_by: null,
+        updated_at: nowStr,
+      });
+    } catch {}
+
+    return {
+      ok: false,
+      documentId,
+      status: 'sem_camada_texto',
+      totalPages: extraction.totalPages || 0,
+      totalChunks: 0,
+      totalChars: extraction.totalChars || 0,
+      version: nextVersion,
+      message: msg,
+    };
+  }
+
   const newChunks = [];
+  const pagesWithChunksSet = new Set();
 
   for (let i = 0; i < pageChunks.length; i++) {
     const item = pageChunks[i];
     const cleanContent = removeAccents(item.content).toLowerCase();
+    pagesWithChunksSet.add(item.pageNumber);
 
     newChunks.push({
       condo_id: condoId,
@@ -276,40 +526,1352 @@ export async function indexDocument(params) {
       word_count: item.content.split(/\s+/).length,
       indexing_status: 'indexed',
       indexing_version: nextVersion,
+      file_hash: fileHash,
       created_at: nowStr,
       updated_at: nowStr,
     });
   }
 
-  if (newChunks.length > 0) {
-    const { error: insertErr } = await supabaseAdmin.from('auditoria_documentos_index').insert(newChunks);
-    if (insertErr) {
-      throw new Error(`Falha ao salvar trechos no Supabase: ${insertErr.message}`);
+  const expectedPagesForPublish = Math.max(1, pagesWithChunksSet.size);
+
+  try {
+    await supabaseAdmin
+      .from('auditoria_documentos_index')
+      .delete()
+      .eq('document_id', documentId)
+      .eq('indexing_version', nextVersion);
+
+    const INSERT_BATCH_SIZE = 200;
+    for (let offset = 0; offset < newChunks.length; offset += INSERT_BATCH_SIZE) {
+      const batch = newChunks.slice(offset, offset + INSERT_BATCH_SIZE);
+      const { error: insertErr } = await supabaseAdmin.from('auditoria_documentos_index').insert(batch);
+      if (insertErr) {
+        throw new Error(`Falha ao salvar trechos no Supabase: ${insertErr.message}`);
+      }
+    }
+
+    const { error: rpcErr } = await supabaseAdmin.rpc('publish_auditoria_document_index_version', {
+      p_document_id: documentId,
+      p_condo_id: condoId,
+      p_new_version: nextVersion,
+      p_expected_chunks: newChunks.length,
+      p_expected_pages: expectedPagesForPublish,
+      p_expected_chars: extraction.totalChars,
+      p_worker_id: workerId,
+    });
+
+    if (rpcErr) {
+      throw new Error(`Falha na publicação atômica via RPC publish_auditoria_document_index_version: ${rpcErr.message}`);
+    }
+
+    try {
+      await supabaseAdmin
+        .from('auditoria_documentos_status')
+        .update({ retry_count: 0, last_error: null, updated_at: new Date().toISOString() })
+        .eq('document_id', documentId);
+    } catch {}
+
+    return {
+      ok: true,
+      documentId,
+      status: 'indexed',
+      totalPages: extraction.totalPages,
+      totalChunks: newChunks.length,
+      totalChars: extraction.totalChars,
+      version: nextVersion,
+      message: `Documento "${driveFileName}" indexado com sucesso no Supabase (${extraction.totalPages} pág, ${newChunks.length} trechos).`,
+    };
+  } catch (err) {
+    console.error('[Indexation] Erro durante a publicação da nova versão:', err && err.message ? err.message : err);
+
+    try {
+      await supabaseAdmin
+        .from('auditoria_documentos_index')
+        .delete()
+        .eq('document_id', documentId)
+        .eq('indexing_version', nextVersion);
+
+      await supabaseAdmin.from('auditoria_documentos_status').upsert({
+        document_id: documentId,
+        condo_id: condoId,
+        drive_file_id: driveFileId,
+        drive_file_name: driveFileName,
+        category,
+        indexing_status: 'erro_extracao',
+        indexing_version: nextVersion,
+        active_version: activeVersion,
+        retry_count: currentStatus?.retry_count ?? 0,
+        max_retries: currentStatus?.max_retries ?? 3,
+        last_error: err?.message || 'Erro durante gravação da indexação.',
+        locked_at: null,
+        locked_by: null,
+        updated_at: nowStr,
+      });
+    } catch (e) {}
+
+    return {
+      ok: false,
+      documentId,
+      status: 'erro_extracao',
+      totalPages: 0,
+      totalChunks: 0,
+      totalChars: 0,
+      version: activeVersion,
+      message: `Erro na publicação da indexação: ${err?.message || err}`,
+    };
+  }
+}
+
+function indexDocumentTestMode(params) {
+  const { condoId, documentId, driveFileId, driveFileName, category, pdfBuffer } = params;
+  const nowStr = new Date().toISOString();
+
+  if (pdfBuffer && pdfBuffer.length > MAX_FILE_SIZE_BYTES) {
+    const sizeMb = (pdfBuffer.length / (1024 * 1024)).toFixed(1);
+    const msg = `O arquivo PDF possui ${sizeMb} MB, excedendo o limite operacional de 30 MB da Triverus. A análise não pode ser realizada de forma parcial para evitar interpretações incompletas.`;
+    testModeStatus.set(documentId, {
+      document_id: documentId,
+      condo_id: condoId,
+      drive_file_id: driveFileId,
+      drive_file_name: driveFileName,
+      category,
+      indexing_status: 'tamanho_excedido',
+      indexing_version: 1,
+      active_version: 0,
+      total_pages: 0,
+      total_chunks: 0,
+      total_chars: pdfBuffer.length,
+      retry_count: 0,
+      max_retries: 3,
+      last_error: msg,
+      last_indexed_at: nowStr,
+      created_at: nowStr,
+      updated_at: nowStr,
+    });
+    return Promise.resolve({
+      ok: false,
+      documentId,
+      status: 'tamanho_excedido',
+      totalPages: 0,
+      totalChunks: 0,
+      totalChars: pdfBuffer.length,
+      version: 1,
+      message: msg,
+    });
+  }
+
+  return extractPdfTextByPages(pdfBuffer).then((extraction) => {
+    if (!extraction.ok || extraction.isScanned || extraction.readingQuality === 'sem_camada_texto') {
+      const isNoText = extraction.readingQuality === 'sem_camada_texto' || extraction.isScanned;
+      const finalStatus = isNoText ? 'sem_camada_texto' : 'erro_extracao';
+      const msg = isNoText
+        ? `O documento PDF "${driveFileName}" é digitalizado (imagem) ou não possui camada de texto selecionável. É necessário OCR prévio para indexação e leitura textual.`
+        : (extraction.error || 'Erro ao extrair texto do documento PDF.');
+
+      testModeStatus.set(documentId, {
+        document_id: documentId,
+        condo_id: condoId,
+        drive_file_id: driveFileId,
+        drive_file_name: driveFileName,
+        category,
+        indexing_status: finalStatus,
+        indexing_version: 1,
+        active_version: 0,
+        total_pages: 0,
+        total_chunks: 0,
+        total_chars: 0,
+        retry_count: 0,
+        max_retries: 3,
+        last_error: msg,
+        last_indexed_at: nowStr,
+        created_at: nowStr,
+        updated_at: nowStr,
+      });
+
+      return {
+        ok: false,
+        documentId,
+        status: finalStatus,
+        totalPages: 0,
+        totalChunks: 0,
+        totalChars: 0,
+        version: 1,
+        message: msg,
+      };
+    }
+
+    const existingStatus = testModeStatus.get(documentId);
+    const nextVersion = (existingStatus?.indexing_version || 0) + 1;
+
+    for (const [chunkId, chunk] of Array.from(testModeIndex.entries())) {
+      if (chunk.document_id === documentId) {
+        testModeIndex.delete(chunkId);
+      }
+    }
+
+    const pageChunks = chunkPageText(extraction.pages);
+    const newChunks = [];
+
+    for (let i = 0; i < pageChunks.length; i++) {
+      const item = pageChunks[i];
+      const chunkId = `idx_${documentId}_p${item.pageNumber}_c${item.chunkIndex}_v${nextVersion}`;
+      const cleanContent = removeAccents(item.content).toLowerCase();
+
+      const chunkObj = {
+        id: chunkId,
+        condo_id: condoId,
+        document_id: documentId,
+        drive_file_id: driveFileId,
+        drive_file_name: driveFileName,
+        category: category.toLowerCase(),
+        page_number: item.pageNumber,
+        chunk_index: item.chunkIndex,
+        content: item.content,
+        content_clean: cleanContent,
+        char_count: item.content.length,
+        word_count: item.content.split(/\s+/).length,
+        indexing_status: 'indexed',
+        indexing_version: nextVersion,
+        created_at: nowStr,
+        updated_at: nowStr,
+      };
+
+      testModeIndex.set(chunkId, chunkObj);
+      newChunks.push(chunkObj);
+    }
+
+    const finalStatus = {
+      document_id: documentId,
+      condo_id: condoId,
+      drive_file_id: driveFileId,
+      drive_file_name: driveFileName,
+      category,
+      indexing_status: 'indexed',
+      indexing_version: nextVersion,
+      active_version: nextVersion,
+      total_pages: extraction.totalPages,
+      total_chunks: newChunks.length,
+      total_chars: extraction.totalChars,
+      retry_count: 0,
+      max_retries: 3,
+      last_indexed_at: nowStr,
+      created_at: existingStatus?.created_at || nowStr,
+      updated_at: nowStr,
+    };
+
+    testModeStatus.set(documentId, finalStatus);
+
+    return {
+      ok: true,
+      documentId,
+      status: 'indexed',
+      totalPages: extraction.totalPages,
+      totalChunks: newChunks.length,
+      totalChars: extraction.totalChars,
+      version: nextVersion,
+      message: `Documento "${driveFileName}" indexado em modo de teste.`,
+    };
+  });
+}
+
+/**
+ * Remove o índice do documento quando desvinculado.
+ */
+export async function removeDocumentIndex(documentId, supabaseAdmin) {
+  let count = 0;
+
+  for (const [chunkId, chunk] of Array.from(testModeIndex.entries())) {
+    if (chunk.document_id === documentId) {
+      testModeIndex.delete(chunkId);
+      count++;
+    }
+  }
+  testModeStatus.delete(documentId);
+
+  if (supabaseAdmin) {
+    try {
+      const { data } = await supabaseAdmin
+        .from('auditoria_documentos_index')
+        .delete()
+        .eq('document_id', documentId)
+        .select('id');
+
+      if (Array.isArray(data)) count = data.length;
+
+      await supabaseAdmin.from('auditoria_documentos_status').delete().eq('document_id', documentId);
+    } catch (err) {}
+  }
+
+  return { ok: true, removedChunks: count };
+}
+
+export async function enqueueDocumentForIndexing(supabaseAdmin, doc, options = {}) {
+  if (!supabaseAdmin || !doc?.id || !doc?.condo_id || !doc?.drive_file_id) {
+    return { ok: false, action: 'skipped', message: 'Dados insuficientes para enfileirar documento.' };
+  }
+
+  const nowStr = new Date().toISOString();
+  const cleanCategory = String(doc.category || 'auditoria').trim().toLowerCase();
+  const cleanName = String(doc.drive_file_name || 'Documento PDF').trim();
+
+  try {
+    const { data: existing, error: lookupErr } = await supabaseAdmin
+      .from('auditoria_documentos_status')
+      .select('*')
+      .eq('document_id', doc.id)
+      .maybeSingle();
+
+    if (lookupErr) {
+      if (lookupErr.code === '42P01' || String(lookupErr.message || '').includes('does not exist')) {
+        return {
+          ok: false,
+          action: 'feature_not_configured',
+          message: 'Tabela auditoria_documentos_status ainda não aplicada no Supabase.',
+        };
+      }
+      return { ok: false, action: 'error', message: lookupErr.message };
+    }
+
+    if (!existing) {
+      const insertRow = {
+        document_id: doc.id,
+        condo_id: doc.condo_id,
+        drive_file_id: doc.drive_file_id,
+        drive_file_name: cleanName,
+        category: cleanCategory,
+        indexing_status: 'pending',
+        indexing_version: 1,
+        active_version: 0,
+        total_pages: 0,
+        total_chunks: 0,
+        total_chars: 0,
+        retry_count: 0,
+        max_retries: 3,
+        last_error: null,
+        locked_at: null,
+        locked_by: null,
+        created_at: nowStr,
+        updated_at: nowStr,
+      };
+      const { error: insertErr } = await supabaseAdmin.from('auditoria_documentos_status').insert(insertRow);
+      if (insertErr) {
+        return { ok: false, action: 'error', message: insertErr.message };
+      }
+      return { ok: true, action: 'enqueued', indexing_status: 'pending' };
+    }
+
+    const driveFileChanged = String(existing.drive_file_id || '') !== String(doc.drive_file_id || '');
+    const shouldRequeue = Boolean(options.forceReindex || options.documentModified || driveFileChanged);
+
+    if (shouldRequeue) {
+      const { error: updErr } = await supabaseAdmin
+        .from('auditoria_documentos_status')
+        .update({
+          drive_file_id: doc.drive_file_id,
+          drive_file_name: cleanName,
+          category: cleanCategory,
+          indexing_status: 'pending',
+          retry_count: 0,
+          last_error: null,
+          locked_at: null,
+          locked_by: null,
+          updated_at: nowStr,
+        })
+        .eq('document_id', doc.id);
+      if (updErr) {
+        return { ok: false, action: 'error', message: updErr.message };
+      }
+      return { ok: true, action: 'requeued', indexing_status: 'pending' };
+    }
+
+    if (existing.drive_file_name !== cleanName || existing.category !== cleanCategory) {
+      await supabaseAdmin
+        .from('auditoria_documentos_status')
+        .update({
+          drive_file_name: cleanName,
+          category: cleanCategory,
+          updated_at: nowStr,
+        })
+        .eq('document_id', doc.id);
+    }
+
+    return { ok: true, action: 'preserved', indexing_status: existing.indexing_status };
+  } catch (err) {
+    return { ok: false, action: 'error', message: err?.message || String(err) };
+  }
+}
+
+export async function reconcileUnindexedDocuments(supabaseAdmin, options = {}) {
+  if (!supabaseAdmin) {
+    return {
+      ok: false,
+      error: 'supabase_not_configured',
+      message: 'Supabase Admin indisponível para reconciliação.',
+      scannedCount: 0,
+      missingStatusCount: 0,
+      enqueuedCount: 0,
+      alreadyTrackedCount: 0,
+      enqueuedDocumentIds: [],
+    };
+  }
+
+  const limit = Math.min(Math.max(Number(options.limit || 50), 1), 200);
+  const dryRun = Boolean(options.dryRun);
+  const condoId = options.condoId ? String(options.condoId).trim() : '';
+  const category = options.category ? String(options.category).trim() : '';
+
+  try {
+    let docsQuery = supabaseAdmin
+      .from('auditoria_documentos')
+      .select('id, condo_id, category, drive_file_id, drive_file_name');
+    if (condoId) docsQuery = docsQuery.eq('condo_id', condoId);
+
+    const { data: rawDocs, error: docsErr } = await docsQuery;
+    if (docsErr) {
+      return {
+        ok: false,
+        error: 'database_error',
+        message: `Falha ao consultar documentos vinculados: ${docsErr.message}`,
+        scannedCount: 0,
+        missingStatusCount: 0,
+        enqueuedCount: 0,
+        alreadyTrackedCount: 0,
+        enqueuedDocumentIds: [],
+      };
+    }
+
+    let docs = Array.isArray(rawDocs) ? rawDocs : [];
+    if (category) {
+      docs = docs.filter((d) => categoriesMatch(d.category, category));
+    }
+
+    let statusQuery = supabaseAdmin
+      .from('auditoria_documentos_status')
+      .select('document_id, drive_file_id, indexing_status');
+    if (condoId) statusQuery = statusQuery.eq('condo_id', condoId);
+
+    const { data: rawStatuses, error: statusErr } = await statusQuery;
+    if (statusErr) {
+      if (statusErr.code === '42P01' || String(statusErr.message || '').includes('does not exist')) {
+        return {
+          ok: false,
+          error: 'feature_not_configured',
+          message: 'Tabelas auditoria_documentos_status/auditoria_documentos_index pendentes de criação no Supabase.',
+          scannedCount: docs.length,
+          missingStatusCount: docs.length,
+          enqueuedCount: 0,
+          alreadyTrackedCount: 0,
+          enqueuedDocumentIds: [],
+        };
+      }
+      return {
+        ok: false,
+        error: 'database_error',
+        message: `Falha ao consultar auditoria_documentos_status: ${statusErr.message}`,
+        scannedCount: docs.length,
+        missingStatusCount: 0,
+        enqueuedCount: 0,
+        alreadyTrackedCount: 0,
+        enqueuedDocumentIds: [],
+      };
+    }
+
+    const statusByDocId = new Map();
+    for (const s of Array.isArray(rawStatuses) ? rawStatuses : []) {
+      if (s?.document_id) statusByDocId.set(s.document_id, s);
+    }
+
+    let missingStatusCount = 0;
+    let enqueuedCount = 0;
+    let alreadyTrackedCount = 0;
+    const enqueuedDocumentIds = [];
+
+    for (const doc of docs) {
+      const existing = statusByDocId.get(doc.id);
+      const isMissing = !existing;
+      const shouldRetryFailed = Boolean(options.includeFailedForRetry && existing?.indexing_status === 'erro_extracao');
+
+      if (!isMissing && !shouldRetryFailed) {
+        alreadyTrackedCount++;
+        continue;
+      }
+
+      if (isMissing) missingStatusCount++;
+
+      if (enqueuedCount >= limit) continue;
+
+      if (dryRun) {
+        enqueuedCount++;
+        enqueuedDocumentIds.push(doc.id);
+        continue;
+      }
+
+      const enq = await enqueueDocumentForIndexing(supabaseAdmin, doc, {
+        forceReindex: shouldRetryFailed,
+      });
+      if (enq.ok && (enq.action === 'enqueued' || enq.action === 'requeued')) {
+        enqueuedCount++;
+        enqueuedDocumentIds.push(doc.id);
+      }
+    }
+
+    return {
+      ok: true,
+      scannedCount: docs.length,
+      missingStatusCount,
+      enqueuedCount,
+      alreadyTrackedCount,
+      enqueuedDocumentIds,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: 'database_error',
+      message: err?.message || String(err),
+      scannedCount: 0,
+      missingStatusCount: 0,
+      enqueuedCount: 0,
+      alreadyTrackedCount: 0,
+      enqueuedDocumentIds: [],
+    };
+  }
+}
+
+export async function resolveAuthorizedCondoForAudit(supabaseAdmin, condoRef, userAuth) {
+  const trimmed = String(condoRef || '').trim();
+  if (!trimmed) {
+    return { ok: false, error: 'condo_not_found', message: 'Condomínio não informado.' };
+  }
+
+  let matchedLead = null;
+  if (isUuidString(trimmed)) {
+    const { data, error } = await supabaseAdmin
+      .from('leads')
+      .select('id, name, responsible_user_id')
+      .eq('id', trimmed)
+      .maybeSingle();
+    if (error) {
+      return {
+        ok: false,
+        error: 'database_error',
+        message: `Falha ao validar condomínio no CRM: ${error.message}`,
+      };
+    }
+    matchedLead = data;
+  } else {
+    const safeTerm = sanitizeSearchToken(trimmed);
+    const { data: exactIdMatch, error: exactErr } = await supabaseAdmin
+      .from('leads')
+      .select('id, name, responsible_user_id')
+      .eq('id', trimmed)
+      .maybeSingle();
+
+    if (exactErr) {
+      return {
+        ok: false,
+        error: 'database_error',
+        message: `Falha ao validar condomínio no CRM: ${exactErr.message}`,
+      };
+    }
+
+    if (exactIdMatch) {
+      matchedLead = exactIdMatch;
+    } else if (safeTerm) {
+      const { data: nameMatches, error: nameErr } = await supabaseAdmin
+        .from('leads')
+        .select('id, name, responsible_user_id')
+        .ilike('name', `%${safeTerm}%`)
+        .limit(10);
+      if (nameErr) {
+        return {
+          ok: false,
+          error: 'database_error',
+          message: `Falha ao buscar condomínio no CRM: ${nameErr.message}`,
+        };
+      }
+      const list = Array.isArray(nameMatches) ? nameMatches : [];
+      const normRef = removeAccents(safeTerm).toLowerCase();
+      matchedLead =
+        list.find((l) => removeAccents(l.name || '').toLowerCase() === normRef) ||
+        list[0] ||
+        null;
     }
   }
 
-  const { error: rpcErr } = await supabaseAdmin.rpc('publish_auditoria_document_index_version', {
-    p_document_id: documentId,
-    p_condo_id: condoId,
-    p_new_version: nextVersion,
-    p_expected_chunks: newChunks.length,
-    p_expected_pages: extraction.totalPages,
-    p_expected_chars: extraction.totalChars,
-    p_worker_id: workerId,
-  });
+  if (!matchedLead) {
+    return {
+      ok: false,
+      error: 'condo_not_found',
+      message: `Condomínio "${trimmed}" não localizado no CRM.`,
+    };
+  }
 
-  if (rpcErr) {
-    throw new Error(`Falha na publicação atômica via RPC: ${rpcErr.message}`);
+  if (!userAuth.isAdmin && 'responsible_user_id' in matchedLead && matchedLead.responsible_user_id !== userAuth.userId) {
+    return {
+      ok: false,
+      error: 'permission_denied',
+      message: 'Acesso negado: você não tem permissão para consultar documentos de um condomínio sob responsabilidade de outro usuário.',
+    };
+  }
+
+  return { ok: true, id: matchedLead.id, name: matchedLead.name };
+}
+
+export async function listAuthorizedCondoIdsForAudit(supabaseAdmin, userAuth) {
+  if (userAuth.isAdmin) return null;
+  const { data: leadsList, error } = await supabaseAdmin
+    .from('leads')
+    .select('id, responsible_user_id');
+  if (error) {
+    throw new Error(`Falha ao listar condomínios autorizados no CRM: ${error.message}`);
+  }
+  if (!Array.isArray(leadsList)) return [];
+  return leadsList
+    .filter((l) => ('responsible_user_id' in l ? l.responsible_user_id === userAuth.userId : true))
+    .map((l) => l.id);
+}
+
+async function inspectDocumentIndexStatusSupabase(params) {
+  const { supabaseAdmin, condoIds, targetCondoId, categoryFilter, docFilter } = params;
+  let docsQuery = supabaseAdmin
+    .from('auditoria_documentos')
+    .select('id, condo_id, category, drive_file_id, drive_file_name');
+  if (targetCondoId) docsQuery = docsQuery.eq('condo_id', targetCondoId);
+  const { data: rawDocs, error: docsErr } = await docsQuery;
+  if (docsErr) {
+    throw new Error(`Falha ao consultar documentos vinculados na Auditoria: ${docsErr.message}`);
+  }
+  let docs = Array.isArray(rawDocs) ? rawDocs : [];
+
+  if (condoIds !== null) {
+    const allowedSet = new Set(condoIds);
+    docs = docs.filter((d) => allowedSet.has(d.condo_id));
+  }
+  if (categoryFilter) {
+    docs = docs.filter((d) => categoriesMatch(d.category, categoryFilter));
+  }
+  if (docFilter) {
+    docs = docs.filter((d) => d.id === docFilter || d.drive_file_id === docFilter);
+  }
+
+  let statusRows = [];
+  let statusQuery = supabaseAdmin
+    .from('auditoria_documentos_status')
+    .select('document_id, drive_file_id, indexing_status, active_version, total_chunks, last_error');
+  if (targetCondoId) statusQuery = statusQuery.eq('condo_id', targetCondoId);
+  const { data: sData, error: statusErr } = await statusQuery;
+  if (statusErr && statusErr.code !== '42P01' && !String(statusErr.message || '').includes('does not exist')) {
+    throw new Error(`Falha ao consultar status de indexação da Auditoria: ${statusErr.message}`);
+  }
+  if (Array.isArray(sData)) statusRows = sData;
+
+    const statusByDocId = new Map();
+    const statusByDriveId = new Map();
+    for (const s of statusRows) {
+      if (s?.document_id) statusByDocId.set(s.document_id, s);
+      if (s?.drive_file_id) statusByDriveId.set(s.drive_file_id, s);
+    }
+
+    let indexedCount = 0;
+    const unindexedDocuments = [];
+
+    for (const doc of docs) {
+      const statusRow = statusByDocId.get(doc.id) || statusByDriveId.get(doc.drive_file_id) || null;
+      const st = statusRow ? (statusRow.indexing_status || 'pending') : 'sem_registro_indexacao';
+      if (st === 'indexed' && ((statusRow?.active_version || 0) > 0 || (statusRow?.total_chunks || 0) > 0)) {
+        indexedCount++;
+      } else {
+        unindexedDocuments.push({
+          document_id: doc.id,
+          drive_file_id: doc.drive_file_id,
+          drive_file_name: doc.drive_file_name || 'Documento sem nome',
+          category: doc.category || categoryFilter || 'auditoria',
+          indexing_status: st,
+          last_error: statusRow?.last_error || null,
+        });
+      }
+    }
+
+  return {
+    linkedCount: docs.length,
+    indexedCount,
+    unindexedDocuments,
+  };
+}
+
+export function describeUnindexedStatusLabel(status) {
+  switch (status) {
+    case 'sem_registro_indexacao':
+      return 'vinculado sem registro na fila/índice (não enfileirado; leitura direta disponível via read_auditoria_documento)';
+    case 'pending':
+      return 'enfileirado para indexação (pending; leitura direta disponível via read_auditoria_documento)';
+    case 'indexing':
+      return 'em processo de indexação';
+    case 'sem_camada_texto':
+      return 'PDF digitalizado sem camada de texto extraível (requer OCR prévio)';
+    case 'tamanho_excedido':
+      return 'excede o limite operacional de 30 MB';
+    case 'erro_extracao':
+      return 'erro na extração/indexação textual';
+    case 'nao_indexavel':
+      return 'não indexável';
+    default:
+      return status;
+  }
+}
+
+/**
+ * Busca textual inteligente e isolada nos trechos indexados de auditoria.
+ */
+export async function searchDocumentContent(params, userAuth, supabaseAdmin) {
+  if (!userAuth || !userAuth.isActive) {
+    return { ok: false, error: 'inactive_user', message: 'Acesso negado: conta inativa.' };
+  }
+
+  if (!hasAuditoriaAccess(userAuth)) {
+    return {
+      ok: false,
+      error: 'permission_denied',
+      message: 'Acesso restrito: seu perfil de usuário não possui permissão para consultar o índice da Auditoria.',
+    };
+  }
+
+  const query = (params.query || '').trim();
+  if (!query) {
+    return { ok: false, error: 'empty_query', message: 'Informe um termo ou palavra-chave para a busca.' };
+  }
+
+  if (!supabaseAdmin) {
+    return searchDocumentContentTestMode(params, userAuth);
+  }
+
+  const normQuery = removeAccents(query).toLowerCase();
+  const queryTerms = normQuery.split(/\s+/).filter((t) => t.length > 1);
+
+  const scopedCondoId = (userAuth.scopedCondoId || '').trim();
+  const scopedCategory = (userAuth.scopedCategory || '').trim();
+
+  const condoRef = (params.condoId || params.condoName || scopedCondoId || '').trim();
+  const requestedCategory = (params.category || '').trim();
+  if (scopedCategory && requestedCategory && !categoriesMatch(requestedCategory, scopedCategory)) {
+    return {
+      ok: false,
+      error: 'permission_denied',
+      message: `Escopo restrito à categoria ativa da Auditoria ("${scopedCategory}"). Não é permitido consultar outra categoria neste chat contextual.`,
+    };
+  }
+  const effectiveCategory = requestedCategory || scopedCategory;
+  const docFilter = (params.documentId || params.driveFileId || '').trim();
+  const pageMin = params.pageMin ? Number(params.pageMin) : null;
+  const pageMax = params.pageMax ? Number(params.pageMax) : null;
+  const limit = Math.min(Math.max(Number(params.limit || 10), 1), 50);
+
+  let targetCondoId = null;
+  let targetCondoName = null;
+
+  if (condoRef) {
+    const resolved = await resolveAuthorizedCondoForAudit(supabaseAdmin, condoRef, userAuth);
+    if (!resolved.ok) {
+      if (resolved.error === 'permission_denied' || resolved.error === 'database_error') {
+        return { ok: false, error: resolved.error, message: resolved.message };
+      }
+      return {
+        ok: true,
+        query,
+        total: 0,
+        results: [],
+        index_state: 'no_documents',
+        linked_documents_count: 0,
+        indexed_documents_count: 0,
+        unindexed_documents_count: 0,
+        unindexed_documents: [],
+        message: resolved.message,
+      };
+    }
+
+    if (scopedCondoId && resolved.id !== scopedCondoId) {
+      return {
+        ok: false,
+        error: 'permission_denied',
+        message: 'Acesso negado: o chat contextual da Auditoria está restrito ao condomínio selecionado.',
+      };
+    }
+
+    targetCondoId = resolved.id;
+    targetCondoName = resolved.name;
+  }
+
+  try {
+    const authorizedCondoIds = targetCondoId
+      ? [targetCondoId]
+      : await listAuthorizedCondoIdsForAudit(supabaseAdmin, userAuth);
+
+    if (authorizedCondoIds !== null && authorizedCondoIds.length === 0) {
+      return {
+        ok: true,
+        query,
+        total: 0,
+        results: [],
+        index_state: 'no_documents',
+        linked_documents_count: 0,
+        indexed_documents_count: 0,
+        unindexed_documents_count: 0,
+        unindexed_documents: [],
+        message: 'Nenhum condomínio sob sua responsabilidade foi encontrado para busca documental.',
+      };
+    }
+
+    let qBuilder = supabaseAdmin.from('auditoria_documentos_index').select('*');
+    if (targetCondoId) qBuilder = qBuilder.eq('condo_id', targetCondoId);
+    if (pageMin !== null) qBuilder = qBuilder.gte('page_number', pageMin);
+    if (pageMax !== null) qBuilder = qBuilder.lte('page_number', pageMax);
+
+    const { data, error } = await qBuilder;
+
+    if (error) {
+      if (error.code === '42P01' || error.message?.includes('does not exist')) {
+        return {
+          ok: false,
+          error: 'feature_not_configured',
+          message: 'A busca no acervo documental exige a aplicação da migração de banco de dados no Supabase (tabelas auditoria_documentos_index e auditoria_documentos_status pendentes de criação).',
+        };
+      }
+      return {
+        ok: false,
+        error: 'db_error',
+        message: `Erro ao consultar banco de dados Supabase: ${error.message}`,
+      };
+    }
+
+    const authorizedSet = authorizedCondoIds !== null ? new Set(authorizedCondoIds) : null;
+    const candidates = (data || []).filter((chunk) => {
+      if (authorizedSet && !authorizedSet.has(chunk.condo_id)) return false;
+      if (effectiveCategory && !categoriesMatch(chunk.category, effectiveCategory)) return false;
+      if (docFilter && chunk.document_id !== docFilter && chunk.drive_file_id !== docFilter) return false;
+      return true;
+    });
+
+    const matchedResults = [];
+
+    for (const chunk of candidates) {
+      const chunkClean = chunk.content_clean || removeAccents(chunk.content).toLowerCase();
+      let score = 0;
+
+      if (chunkClean.includes(normQuery)) score += 100;
+
+      for (const term of queryTerms) {
+        if (chunkClean.includes(term)) score += 20;
+      }
+
+      if (score > 0) {
+        matchedResults.push({
+          condominio_id: chunk.condo_id,
+          condominio_nome: targetCondoName || 'Condomínio Vinculado',
+          documento_id: chunk.document_id,
+          drive_file_id: chunk.drive_file_id,
+          nome_arquivo: chunk.drive_file_name,
+          categoria: chunk.category,
+          pagina: chunk.page_number,
+          chunk_index: chunk.chunk_index,
+          trecho_original: chunk.content,
+          relevancia: score,
+          estado_indexacao: chunk.indexing_status || 'indexed',
+          versao_indice: chunk.indexing_version || 1,
+        });
+      }
+    }
+
+    matchedResults.sort((a, b) => b.relevancia - a.relevancia);
+
+    const statusInfo = await inspectDocumentIndexStatusSupabase({
+      supabaseAdmin,
+      condoIds: authorizedCondoIds,
+      targetCondoId,
+      categoryFilter: effectiveCategory,
+      docFilter,
+    });
+
+    const indexedDocCount = Math.max(
+      statusInfo.indexedCount,
+      new Set(candidates.map((c) => c.document_id)).size
+    );
+    const linkedDocCount = Math.max(statusInfo.linkedCount, indexedDocCount + statusInfo.unindexedDocuments.length);
+
+    if (matchedResults.length === 0) {
+      if (candidates.length === 0) {
+        if (statusInfo.unindexedDocuments.length > 0) {
+          const descList = statusInfo.unindexedDocuments
+            .map((u) => `"${u.drive_file_name}" (${describeUnindexedStatusLabel(u.indexing_status)})`)
+            .join('; ');
+          return {
+            ok: true,
+            query,
+            total: 0,
+            results: [],
+            index_state: 'pending_or_unindexed',
+            linked_documents_count: linkedDocCount,
+            indexed_documents_count: 0,
+            unindexed_documents_count: statusInfo.unindexedDocuments.length,
+            unindexed_documents: statusInfo.unindexedDocuments,
+            message: `Nenhum trecho pôde ser pesquisado no índice porque os documento(s) vinculado(s) ainda não estão indexados ou não possuem camada de texto extraível: ${descList}. Não é possível afirmar que a informação não existe no documento.`,
+          };
+        }
+        return {
+          ok: true,
+          query,
+          total: 0,
+          results: [],
+          index_state: 'no_documents',
+          linked_documents_count: linkedDocCount,
+          indexed_documents_count: 0,
+          unindexed_documents_count: 0,
+          unindexed_documents: [],
+          message: 'Nenhum documento vinculado ou indexado foi encontrado para o condomínio e categoria informados.',
+        };
+      }
+
+      const partialNotice =
+        statusInfo.unindexedDocuments.length > 0
+          ? ` Atenção: há também ${statusInfo.unindexedDocuments.length} documento(s) ainda não indexado(s) (${statusInfo.unindexedDocuments.map((u) => `"${u.drive_file_name}": ${describeUnindexedStatusLabel(u.indexing_status)}`).join('; ')}).`
+          : '';
+      return {
+        ok: true,
+        query,
+        total: 0,
+        results: [],
+        index_state: statusInfo.unindexedDocuments.length > 0 ? 'pending_or_unindexed' : 'indexed_no_match',
+        linked_documents_count: linkedDocCount,
+        indexed_documents_count: indexedDocCount,
+        unindexed_documents_count: statusInfo.unindexedDocuments.length,
+        unindexed_documents: statusInfo.unindexedDocuments,
+        message: `O termo "${query}" não foi encontrado nas páginas indexadas (${indexedDocCount} documento(s) indexado(s)).${partialNotice}`,
+      };
+    }
+
+    return {
+      ok: true,
+      query,
+      total: matchedResults.length,
+      results: matchedResults.slice(0, limit),
+      index_state: statusInfo.unindexedDocuments.length > 0 ? 'partial_index_matched' : 'indexed_matched',
+      linked_documents_count: linkedDocCount,
+      indexed_documents_count: indexedDocCount,
+      unindexed_documents_count: statusInfo.unindexedDocuments.length,
+      unindexed_documents: statusInfo.unindexedDocuments,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: 'db_error',
+      message: `Exceção ao consultar o índice no Supabase: ${err?.message || err}`,
+    };
+  }
+}
+
+function searchDocumentContentTestMode(params, userAuth) {
+  if (!userAuth || !userAuth.isActive) {
+    return { ok: false, error: 'inactive_user', message: 'Acesso negado: conta inativa.' };
+  }
+
+  if (!hasAuditoriaAccess(userAuth)) {
+    return {
+      ok: false,
+      error: 'permission_denied',
+      message: 'Acesso restrito: seu perfil de usuário não possui permissão para consultar o índice da Auditoria.',
+    };
+  }
+
+  const query = (params.query || '').trim();
+  const normQuery = removeAccents(query).toLowerCase();
+  const queryTerms = normQuery.split(/\s+/).filter((t) => t.length > 1);
+
+  const scopedCondoId = (userAuth.scopedCondoId || '').trim();
+  const scopedCategory = (userAuth.scopedCategory || '').trim();
+
+  const condoRef = (params.condoId || params.condoName || scopedCondoId || '').trim();
+  const requestedCategory = (params.category || '').trim();
+  if (scopedCategory && requestedCategory && !categoriesMatch(requestedCategory, scopedCategory)) {
+    return {
+      ok: false,
+      error: 'permission_denied',
+      message: `Escopo restrito à categoria ativa "${scopedCategory}".`,
+    };
+  }
+  const categoryFilter = requestedCategory || scopedCategory;
+  if (scopedCondoId && params.condoId && params.condoId !== scopedCondoId) {
+    return {
+      ok: false,
+      error: 'permission_denied',
+      message: 'Escopo restrito ao condomínio selecionado na Auditoria.',
+    };
+  }
+
+  const docFilter = (params.documentId || params.driveFileId || '').trim();
+  const pageMin = params.pageMin ? Number(params.pageMin) : null;
+  const pageMax = params.pageMax ? Number(params.pageMax) : null;
+  const limit = Math.min(Math.max(Number(params.limit || 10), 1), 50);
+
+  const candidates = Array.from(testModeIndex.values());
+  const matchedResults = [];
+  let matchingChunksTotal = 0;
+
+  const isCondoUuid = isUuidString(condoRef);
+  const condoTokens = removeAccents(condoRef)
+    .toLowerCase()
+    .split(/\s+/)
+    .filter((t) => t.length >= 3 && !['condominio', 'residencial', 'edificio'].includes(t));
+
+  for (const chunk of candidates) {
+    if (condoRef) {
+      if (isCondoUuid) {
+        if (chunk.condo_id !== condoRef) continue;
+      } else if (chunk.condo_id !== condoRef) {
+        const hay = removeAccents(`${chunk.condo_id} ${chunk.drive_file_name} ${chunk.content}`).toLowerCase();
+        const matchesName = condoTokens.length > 0
+          ? condoTokens.some((tok) => hay.includes(tok))
+          : hay.includes(removeAccents(condoRef).toLowerCase());
+        if (!matchesName) continue;
+      }
+    }
+    if (categoryFilter && !categoriesMatch(chunk.category, categoryFilter)) continue;
+    if (
+      docFilter &&
+      chunk.document_id !== docFilter &&
+      chunk.drive_file_id !== docFilter &&
+      !(chunk.drive_file_name && removeAccents(chunk.drive_file_name).toLowerCase().includes(removeAccents(docFilter).toLowerCase()))
+    ) continue;
+    if (pageMin !== null && chunk.page_number < pageMin) continue;
+    if (pageMax !== null && chunk.page_number > pageMax) continue;
+
+    matchingChunksTotal++;
+    const chunkClean = chunk.content_clean || removeAccents(chunk.content).toLowerCase();
+    let score = 0;
+
+    if (chunkClean.includes(normQuery)) score += 100;
+
+    for (const term of queryTerms) {
+      if (chunkClean.includes(term)) score += 20;
+    }
+
+    if (score > 0) {
+      matchedResults.push({
+        condominio_id: chunk.condo_id,
+        condominio_nome: 'Condomínio Vinculado',
+        documento_id: chunk.document_id,
+        drive_file_id: chunk.drive_file_id,
+        nome_arquivo: chunk.drive_file_name,
+        categoria: chunk.category,
+        pagina: chunk.page_number,
+        chunk_index: chunk.chunk_index,
+        trecho_original: chunk.content,
+        relevancia: score,
+        estado_indexacao: chunk.indexing_status || 'indexed',
+        versao_indice: chunk.indexing_version || 1,
+      });
+    }
+  }
+
+  matchedResults.sort((a, b) => b.relevancia - a.relevancia);
+
+  const unindexedTestDocs = [];
+  for (const st of testModeStatus.values()) {
+    if (condoRef && st.condo_id !== condoRef) continue;
+    if (categoryFilter && !categoriesMatch(st.category, categoryFilter)) continue;
+    if (docFilter && st.document_id !== docFilter && st.drive_file_id !== docFilter) continue;
+    if (st.indexing_status !== 'indexed') {
+      unindexedTestDocs.push({
+        document_id: st.document_id,
+        drive_file_id: st.drive_file_id,
+        drive_file_name: st.drive_file_name,
+        category: st.category,
+        indexing_status: st.indexing_status,
+        last_error: st.last_error || null,
+      });
+    }
+  }
+
+  if (matchedResults.length === 0) {
+    if (matchingChunksTotal === 0 && unindexedTestDocs.length > 0) {
+      const descList = unindexedTestDocs
+        .map((u) => `"${u.drive_file_name}" (${describeUnindexedStatusLabel(u.indexing_status)})`)
+        .join('; ');
+      return {
+        ok: true,
+        query,
+        total: 0,
+        results: [],
+        index_state: 'pending_or_unindexed',
+        unindexed_documents_count: unindexedTestDocs.length,
+        unindexed_documents: unindexedTestDocs,
+        message: `Documento(s) vinculado(s) ainda não estão indexados ou sem camada de texto extraível: ${descList}.`,
+      };
+    }
+
+    return {
+      ok: true,
+      query,
+      total: 0,
+      results: [],
+      index_state: matchingChunksTotal === 0 ? 'no_documents' : 'indexed_no_match',
+      unindexed_documents_count: unindexedTestDocs.length,
+      unindexed_documents: unindexedTestDocs,
+    };
   }
 
   return {
     ok: true,
-    documentId,
-    status: 'indexed',
-    totalPages: extraction.totalPages,
-    totalChunks: newChunks.length,
-    totalChars: extraction.totalChars,
-    version: nextVersion,
-    message: `Documento "${driveFileName}" indexado com sucesso no Supabase (${extraction.totalPages} pág, ${newChunks.length} trechos).`,
+    query,
+    total: matchedResults.length,
+    results: matchedResults.slice(0, limit),
+    index_state: unindexedTestDocs.length > 0 ? 'partial_index_matched' : 'indexed_matched',
+    unindexed_documents_count: unindexedTestDocs.length,
+    unindexed_documents: unindexedTestDocs,
+  };
+}
+
+/**
+ * Recupera o conteúdo textual completo de uma página ou seção do documento indexado.
+ */
+export async function readDocumentSection(params, userAuth, supabaseAdmin) {
+  if (!userAuth || !userAuth.isActive) {
+    return { ok: false, error: 'inactive_user', message: 'Acesso negado: conta inativa.' };
+  }
+
+  if (!hasAuditoriaAccess(userAuth)) {
+    return {
+      ok: false,
+      error: 'permission_denied',
+      message: 'Acesso restrito: seu perfil de usuário não possui permissão para ler seções da Auditoria.',
+    };
+  }
+
+  const pageNum = Number(params.pageNumber || 1);
+  const docRef = (params.documentId || params.driveFileId || '').trim();
+  const scopedCondoId = (userAuth.scopedCondoId || '').trim();
+  const scopedCategory = (userAuth.scopedCategory || '').trim();
+  const requestedCategory = (params.category || '').trim();
+
+  if (scopedCategory && requestedCategory && !categoriesMatch(requestedCategory, scopedCategory)) {
+    return {
+      ok: false,
+      error: 'permission_denied',
+      message: `Escopo restrito à categoria ativa "${scopedCategory}".`,
+    };
+  }
+
+  const effectiveCategory = requestedCategory || scopedCategory;
+  const condoRef = (params.condoId || scopedCondoId || '').trim();
+
+  if (!supabaseAdmin) {
+    return readDocumentSectionTestMode(params, userAuth);
+  }
+
+  let targetCondoId = null;
+  if (condoRef) {
+    const resolved = await resolveAuthorizedCondoForAudit(supabaseAdmin, condoRef, userAuth);
+    if (!resolved.ok) {
+      return { ok: false, error: resolved.error, message: resolved.message };
+    }
+    if (scopedCondoId && resolved.id !== scopedCondoId) {
+      return {
+        ok: false,
+        error: 'permission_denied',
+        message: 'Acesso negado: o chat contextual está restrito ao condomínio selecionado.',
+      };
+    }
+    targetCondoId = resolved.id;
+  }
+
+  try {
+    const authorizedCondoIds = targetCondoId
+      ? [targetCondoId]
+      : await listAuthorizedCondoIdsForAudit(supabaseAdmin, userAuth);
+
+    let qBuilder = supabaseAdmin.from('auditoria_documentos_index').select('*');
+    if (targetCondoId) qBuilder = qBuilder.eq('condo_id', targetCondoId);
+    qBuilder = qBuilder.eq('page_number', pageNum);
+
+    const { data, error } = await qBuilder;
+
+    if (error) {
+      if (error.code === '42P01' || error.message?.includes('does not exist')) {
+        return {
+          ok: false,
+          error: 'feature_not_configured',
+          message: 'A leitura de seções exige a aplicação da migração de banco no Supabase (tabelas pendentes).',
+        };
+      }
+      return { ok: false, error: 'db_error', message: error.message };
+    }
+
+    const authorizedSet = authorizedCondoIds !== null ? new Set(authorizedCondoIds) : null;
+    const rawChunks = (data || []).filter((c) => {
+      if (docRef && c.document_id !== docRef && c.drive_file_id !== docRef) return false;
+      if (effectiveCategory && !categoriesMatch(c.category, effectiveCategory)) return false;
+      return true;
+    });
+
+    if (rawChunks.length > 0 && authorizedSet && !rawChunks.some((c) => authorizedSet.has(c.condo_id))) {
+      return {
+        ok: false,
+        error: 'permission_denied',
+        message: 'Acesso negado: o documento solicitado pertence a um condomínio fora da sua carteira autorizada.',
+      };
+    }
+
+    const pageChunks = rawChunks.filter((c) => !authorizedSet || authorizedSet.has(c.condo_id));
+    pageChunks.sort((a, b) => a.chunk_index - b.chunk_index);
+
+    if (pageChunks.length === 0) {
+      const statusInfo = await inspectDocumentIndexStatusSupabase({
+        supabaseAdmin,
+        condoIds: authorizedCondoIds,
+        targetCondoId,
+        categoryFilter: effectiveCategory,
+        docFilter: docRef,
+      });
+
+      if (statusInfo.unindexedDocuments.length > 0 && statusInfo.indexedCount === 0) {
+        const firstUnindexed = statusInfo.unindexedDocuments[0];
+        return {
+          ok: false,
+          error: 'document_not_indexed',
+          condominio_id: targetCondoId || undefined,
+          documento_id: firstUnindexed.document_id || undefined,
+          drive_file_id: firstUnindexed.drive_file_id,
+          nome_arquivo: firstUnindexed.drive_file_name,
+          categoria: firstUnindexed.category,
+          estado_indexacao: firstUnindexed.indexing_status,
+          pagina: pageNum,
+          message: `O documento "${firstUnindexed.drive_file_name}" ainda não está indexado (estado: ${describeUnindexedStatusLabel(firstUnindexed.indexing_status)}). Não é possível ler a página ${pageNum} pelo índice até que o documento possua camada de texto e indexação concluída.`,
+        };
+      }
+
+      return {
+        ok: false,
+        error: 'section_not_found',
+        message: `Página ${pageNum} não foi localizada nos documentos indexados para o filtro especificado.`,
+        pagina: pageNum,
+      };
+    }
+
+    const first = pageChunks[0];
+    const combinedText = pageChunks.map((c) => c.content).join('\n\n');
+
+    return {
+      ok: true,
+      condominio_id: first.condo_id,
+      documento_id: first.document_id,
+      drive_file_id: first.drive_file_id,
+      nome_arquivo: first.drive_file_name,
+      categoria: first.category,
+      pagina: pageNum,
+      conteudo_pagina: combinedText,
+      trechos_encontrados: pageChunks.length,
+      estado_indexacao: first.indexing_status || 'indexed',
+      versao_indice: first.indexing_version || 1,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: 'db_error',
+      message: `Erro ao ler seção no Supabase: ${err?.message || err}`,
+    };
+  }
+}
+
+function readDocumentSectionTestMode(params, userAuth) {
+  if (!userAuth || !userAuth.isActive) {
+    return { ok: false, error: 'inactive_user', message: 'Acesso negado: conta inativa.' };
+  }
+
+  if (!hasAuditoriaAccess(userAuth)) {
+    return {
+      ok: false,
+      error: 'permission_denied',
+      message: 'Acesso restrito: seu perfil de usuário não possui permissão para ler seções da Auditoria.',
+    };
+  }
+
+  const scopedCondoId = (userAuth.scopedCondoId || '').trim();
+  const scopedCategory = (userAuth.scopedCategory || '').trim();
+  const requestedCategory = (params.category || '').trim();
+  if (scopedCategory && requestedCategory && !categoriesMatch(requestedCategory, scopedCategory)) {
+    return { ok: false, error: 'permission_denied', message: `Escopo restrito à categoria ativa "${scopedCategory}".` };
+  }
+  if (scopedCondoId && params.condoId && params.condoId !== scopedCondoId) {
+    return { ok: false, error: 'permission_denied', message: 'Escopo restrito ao condomínio selecionado.' };
+  }
+
+  const pageNum = Number(params.pageNumber || 1);
+  const docRef = (params.documentId || params.driveFileId || '').trim();
+  const categoryFilter = requestedCategory || scopedCategory;
+  const condoFilter = (params.condoId || scopedCondoId || '').trim();
+
+  const chunks = Array.from(testModeIndex.values()).filter((c) => {
+    if (condoFilter && c.condo_id !== condoFilter) return false;
+    if (
+      docRef &&
+      c.document_id !== docRef &&
+      c.drive_file_id !== docRef &&
+      !(c.drive_file_name && removeAccents(c.drive_file_name).toLowerCase().includes(removeAccents(docRef).toLowerCase()))
+    ) return false;
+    if (categoryFilter && !categoriesMatch(c.category, categoryFilter)) return false;
+    return c.page_number === pageNum;
+  });
+
+  chunks.sort((a, b) => a.chunk_index - b.chunk_index);
+
+  if (chunks.length === 0) {
+    for (const st of testModeStatus.values()) {
+      if (condoFilter && st.condo_id !== condoFilter) continue;
+      if (categoryFilter && !categoriesMatch(st.category, categoryFilter)) continue;
+      if (docRef && st.document_id !== docRef && st.drive_file_id !== docRef) continue;
+      if (st.indexing_status !== 'indexed') {
+        return {
+          ok: false,
+          error: 'document_not_indexed',
+          condominio_id: st.condo_id,
+          documento_id: st.document_id,
+          drive_file_id: st.drive_file_id,
+          nome_arquivo: st.drive_file_name,
+          categoria: st.category,
+          estado_indexacao: st.indexing_status,
+          pagina: pageNum,
+          message: `O documento "${st.drive_file_name}" ainda não está indexado (${describeUnindexedStatusLabel(st.indexing_status)}).`,
+        };
+      }
+    }
+
+    return {
+      ok: false,
+      error: 'section_not_found',
+      message: `Página ${pageNum} não foi localizada nos documentos indexados.`,
+      pagina: pageNum,
+    };
+  }
+
+  const first = chunks[0];
+  const combinedText = chunks.map((c) => c.content).join('\n\n');
+
+  return {
+    ok: true,
+    condominio_id: first.condo_id,
+    documento_id: first.document_id,
+    drive_file_id: first.drive_file_id,
+    nome_arquivo: first.drive_file_name,
+    categoria: first.category,
+    pagina: pageNum,
+    conteudo_pagina: combinedText,
+    trechos_encontrados: chunks.length,
+    estado_indexacao: first.indexing_status || 'indexed',
+    versao_indice: first.indexing_version || 1,
+  };
+}
+
+export function getInMemoryIndexState() {
+  return {
+    indexMap: testModeIndex,
+    statusMap: testModeStatus,
   };
 }

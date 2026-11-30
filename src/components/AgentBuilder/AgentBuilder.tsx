@@ -2,7 +2,10 @@ import React, { useState, useEffect, useRef } from 'react';
 import confetti from 'canvas-confetti';
 import { CheckCircle2, AlertCircle } from 'lucide-react';
 import {
+  AgentDataPrivacyPolicy,
   AgentSlotData,
+  DEFAULT_AGENT_DATA_PRIVACY_POLICY,
+  OpenRouterPrivacyCapabilities,
   OwlAvatarOption,
   BrainProfile,
 } from '../../types/agentBuilder';
@@ -15,7 +18,11 @@ import {
   syncGlobalAssignmentsWithBackend,
   persistAgentToBackend,
   removeAgentFromBackend,
+  fetchDynamicModelCatalog,
+  fetchOpenRouterPrivacyCapabilities,
+  getDefaultPrivacyCapabilities,
 } from '../../lib/agentStore';
+import { evaluateModelCompatibility } from './modals/modelModalUtils';
 import { useUserPermissions } from '../../lib/permissionsContext';
 import { AgentSidebarSlots } from './AgentSidebarSlots';
 import { AgentCenterCircuit } from './AgentCenterCircuit';
@@ -39,6 +46,8 @@ const createDefaultDraft = (slotNumber = 1): AgentSlotData => ({
   brainProfile: '' as BrainProfile,
   modelId: '',
   isConfigured: false,
+  dataPrivacyPolicy: DEFAULT_AGENT_DATA_PRIVACY_POLICY,
+  dataPrivacyAcknowledged: false,
   capabilities: {
     crm: false,
     auditoria: false,
@@ -70,6 +79,9 @@ export const AgentBuilder: React.FC = () => {
 
   // Avatar speech bubble state
   const [speechBubbleText, setSpeechBubbleText] = useState<string | null>(null);
+  const [privacyCapabilities, setPrivacyCapabilities] = useState<OpenRouterPrivacyCapabilities>(
+    getDefaultPrivacyCapabilities
+  );
   const speechBubbleTimerRef = useRef<NodeJS.Timeout | null>(null);
 
   const triggerSpeechBubble = (text: string) => {
@@ -89,6 +101,9 @@ export const AgentBuilder: React.FC = () => {
       if (agents && agents.length > 0) setSavedAgents(agents);
     });
     syncGlobalAssignmentsWithBackend();
+    fetchOpenRouterPrivacyCapabilities().then((caps) => {
+      if (caps) setPrivacyCapabilities(caps);
+    });
 
     const unsubscribe = subscribeToAgents(() => {
       const updated = getSavedAgents();
@@ -207,22 +222,26 @@ export const AgentBuilder: React.FC = () => {
     setSuccessToast('Função e capacidades atualizadas com sucesso.');
     setTimeout(() => setSuccessToast(null), 4000);
 
-    // Revalidação de compatibilidade do modelo atual com as novas capacidades
+    // Revalidação de compatibilidade do modelo OpenRouter atual com as novas capacidades e privacidade do agente
     if (currentSlot.modelId && capabilities) {
-      const currentModelId = currentSlot.modelId.toLowerCase();
-      const reqAuditoria = Boolean(capabilities.auditoria);
-      const reqCrm = Boolean(capabilities.crm);
-
-      const isNoTools = currentModelId.includes('o1-preview') || currentModelId.includes('o1-mini');
-      const isNoPdf = !currentModelId.includes('gpt-4o') && !currentModelId.includes('o1') && !currentModelId.includes('gemini') && !currentModelId.includes('o3-mini');
-
-      if ((reqAuditoria || reqCrm) && isNoTools) {
-        triggerSpeechBubble('⚠️ O modelo atual não suporta ferramentas. Por favor selecione um modelo compatível.');
-        setActiveModal('model');
-        return { ok: true };
+      const catRes = await fetchDynamicModelCatalog().catch(() => null);
+      if (catRes?.privacyCapabilities) {
+        setPrivacyCapabilities(catRes.privacyCapabilities);
       }
-      if (reqAuditoria && isNoPdf) {
-        triggerSpeechBubble('⚠️ A capacidade Auditoria exige um modelo com suporte a leitura de PDFs. Selecione um modelo compatível.');
+      const currentModel = catRes?.catalog?.find(
+        (m: any) => m?.id && String(m.id).toLowerCase() === currentSlot.modelId.toLowerCase()
+      );
+      const compat = evaluateModelCompatibility(currentModel, capabilities, {
+        privacyPolicy: currentSlot.dataPrivacyPolicy || DEFAULT_AGENT_DATA_PRIVACY_POLICY,
+        safetyRetentionValidated: Boolean(
+          catRes?.privacyCapabilities?.safetyRetentionValidated ?? privacyCapabilities.safetyRetentionValidated
+        ),
+        dataPrivacyAcknowledged: Boolean(currentSlot.dataPrivacyAcknowledged),
+      });
+      if (!currentModel || !compat.isCompatible) {
+        triggerSpeechBubble(
+          `⚠️ ${compat.reason || 'O modelo atual não atende às políticas e ferramentas do agente. Selecione um modelo compatível.'}`
+        );
         setActiveModal('model');
         return { ok: true };
       }
@@ -252,6 +271,74 @@ export const AgentBuilder: React.FC = () => {
     } else if (brainProfile === 'avancado') {
       triggerSpeechBubble('Uau! Agora posso dar o meu melhor! 🚀');
     }
+  };
+
+  // Data privacy change handler (strictly max_privacy | safety_retention, Stage 1 + admin ack guarded)
+  const handleChangeDataPrivacy = async (
+    policy: AgentDataPrivacyPolicy,
+    acknowledged: boolean
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (!isAdmin && activeAgentId !== 'new') {
+      const msg = 'Apenas administradores ativos podem alterar a privacidade dos dados.';
+      triggerSpeechBubble(`🔒 ${msg}`);
+      return { ok: false, error: msg };
+    }
+
+    if (policy === 'safety_retention') {
+      if (!privacyCapabilities.safetyRetentionValidated) {
+        const msg =
+          privacyCapabilities.safetyRetentionUnavailableReason ||
+          'Aguardando configuração de privacidade na OpenRouter.';
+        setErrorToast(msg);
+        setTimeout(() => setErrorToast(null), 5000);
+        return { ok: false, error: msg };
+      }
+      if (!acknowledged) {
+        const msg = 'Confirme a autorização administrativa para ativar retenção de segurança.';
+        setErrorToast(msg);
+        setTimeout(() => setErrorToast(null), 5000);
+        return { ok: false, error: msg };
+      }
+    }
+
+    const cleanAck = policy === 'safety_retention' && acknowledged === true;
+    const res = await updateCurrentSlot({
+      dataPrivacyPolicy: policy,
+      dataPrivacyAcknowledged: cleanAck,
+    });
+
+    if (!res.ok) {
+      return { ok: false, error: res.error };
+    }
+
+    if (policy === 'max_privacy' && currentSlot.modelId) {
+      const catRes = await fetchDynamicModelCatalog().catch(() => null);
+      const currentModel = catRes?.catalog?.find(
+        (m: any) => m?.id && String(m.id).toLowerCase() === currentSlot.modelId.toLowerCase()
+      );
+      if (currentModel) {
+        const compat = evaluateModelCompatibility(currentModel, currentSlot.capabilities || {}, {
+          privacyPolicy: 'max_privacy',
+          safetyRetentionValidated: privacyCapabilities.safetyRetentionValidated,
+          dataPrivacyAcknowledged: false,
+        });
+        if (!compat.isCompatible) {
+          triggerSpeechBubble(
+            '⚠️ Privacidade máxima ativada. Selecione outro modelo compatível com ZDR.'
+          );
+          setActiveModal('model');
+          return { ok: true };
+        }
+      }
+    }
+
+    setSuccessToast(
+      policy === 'safety_retention'
+        ? 'Retenção de segurança autorizada para este agente.'
+        : 'Privacidade máxima (ZDR) ativada para este agente.'
+    );
+    setTimeout(() => setSuccessToast(null), 3500);
+    return { ok: true };
   };
 
   // Model save handler with speech reaction
@@ -439,6 +526,8 @@ export const AgentBuilder: React.FC = () => {
             }
             setActiveModal('model');
           }}
+          privacyCapabilities={privacyCapabilities}
+          onChangeDataPrivacy={handleChangeDataPrivacy}
           speechBubbleText={speechBubbleText}
           isAdmin={isAdmin}
         />
@@ -487,6 +576,10 @@ export const AgentBuilder: React.FC = () => {
         isOpen={activeModal === 'model'}
         initialValue={currentSlot.modelId || ''}
         capabilities={currentSlot.capabilities}
+        privacyPolicy={currentSlot.dataPrivacyPolicy || DEFAULT_AGENT_DATA_PRIVACY_POLICY}
+        dataPrivacyAcknowledged={Boolean(currentSlot.dataPrivacyAcknowledged)}
+        privacyCapabilities={privacyCapabilities}
+        onChangePrivacy={handleChangeDataPrivacy}
         onSave={handleSaveModel}
         onClose={() => setActiveModal(null)}
       />

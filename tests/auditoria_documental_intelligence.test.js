@@ -1,10 +1,31 @@
-import { test, describe } from 'node:test';
+import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { runSearchAuditoriaMemorias, runReadAuditoriaDocumento } from '../auditoriaTools.ts';
 import { ToolRegistry } from '../src/tools/registry.ts';
 import { executeAgentChat } from '../agentExecutionEngine.ts';
+import {
+  registerOpenRouterModelsForTesting,
+  clearOpenRouterModelsForTesting,
+} from '../modelCatalogService.ts';
 
 describe('TRIVERUS — Etapa 2: Inteligência Documental dos Agentes (Cenários A a H)', () => {
+  before(() => {
+    clearOpenRouterModelsForTesting();
+    registerOpenRouterModelsForTesting([
+      {
+        id: 'google/gemini-2.5-flash',
+        displayName: 'Google: Gemini 2.5 Flash',
+        supportsTools: true,
+        supportsThinking: true,
+        zdrCompatible: true,
+        eligibleForAccount: true,
+      },
+    ]);
+  });
+
+  after(() => {
+    clearOpenRouterModelsForTesting();
+  });
   const userAuditorId = 'user_auditor_pedro';
   const userCommercialId = 'user_broker_carla';
 
@@ -188,7 +209,15 @@ describe('TRIVERUS — Etapa 2: Inteligência Documental dos Agentes (Cenários 
     const mockDb = createMockSupabase();
     const res = await runReadAuditoriaDocumento(
       { condoId: 'Mirante', driveFileId: 'drive_pdf_01' },
-      { userId: userAuditorId, isAdmin: false, isActive: true, userPermissions: { can_access_auditoria: true }, supabaseAdmin: mockDb }
+      {
+        userId: userAuditorId,
+        isAdmin: false,
+        isActive: true,
+        userPermissions: { can_access_auditoria: true },
+        supabaseAdmin: mockDb,
+        agentModelId: 'google/gemini-2.5-flash',
+        agent: { modelId: 'google/gemini-2.5-flash', capabilities: { auditoria: true } },
+      }
     );
 
     // Como o download do drive real vai falhar no mock (sem token real da Google Drive API),
@@ -273,12 +302,13 @@ describe('TRIVERUS — Etapa 2: Inteligência Documental dos Agentes (Cenários 
       id: 'agent_auditor_01',
       name: 'Agente de Auditoria Triverus',
       role: 'Especialista em Auditoria e Convenções',
-      modelId: 'gemini-2.5-flash',
+      modelId: 'google/gemini-2.5-flash',
       brainProfile: 'equilibrado',
       capabilities: { crm: true, auditoria: true, memorias: true, google_drive: true, agenda: false },
     };
 
     const res = await executeAgentChat({
+      skipLiveCatalogSync: true,
       agent: agentAuditor,
       messages: [{ role: 'user', content: 'Qual o quórum para alteração da convenção no condomínio Mirante?' }],
       toolContext: {

@@ -6,11 +6,11 @@
     "role": "Auditor Fiscal Senior",
     "prompt": "Atue exclusivamente consultando dados de condomínios e notas fiscais.",
     "brainProfile": "avancado",
-    "modelId": "gemini-1.5-pro",
+    "modelId": "google/gemini-2.5-pro",
     "avatarUrl": "",
     "isConfigured": true,
     "isOfficial": false,
-    "updatedAt": "2026-11-11T12:02:16.544Z"
+    "updatedAt": "2026-11-23T12:36:15.027Z"
   },
   {
     "id": "global_ag_sem_modelo",
@@ -30,6 +30,12 @@
       "memorias": false,
       "agenda": false
     },
-    "updatedAt": "2026-11-11T12:02:16.650Z"
+    "updatedAt": "2026-11-23T12:36:15.144Z",
+    "dataPrivacyPolicy": "max_privacy",
+    "dataPrivacyAcknowledged": false,
+    "dataPrivacyAcknowledgedAt": null,
+    "dataPrivacyAcknowledgedBy": null,
+    "dataPrivacyUpdatedAt": "2026-11-23T12:36:15.144Z",
+    "dataPrivacyUpdatedBy": "user_admin_super"
   }
 ]

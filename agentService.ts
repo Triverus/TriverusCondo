@@ -1,12 +1,109 @@
 import fs from 'fs';
 import path from 'path';
 import type { SupabaseClient } from '@supabase/supabase-js';
-import type { AgentSlotData, BrainProfile } from './src/types/agentBuilder.ts';
+import type { AgentDataPrivacyPolicy, AgentSlotData, BrainProfile } from './src/types/agentBuilder.ts';
 import { resolveModelInfo } from './agentExecutionEngine.ts';
-import { checkModelCapabilityForAgent } from './modelCatalogService.ts';
+import { checkModelCapabilityForAgent, ensureOpenRouterCatalogLoaded } from './modelCatalogService.ts';
+import {
+  isOpenRouterSafetyRetentionValidated,
+  normalizeDataPrivacyPolicy,
+  SAFETY_RETENTION_ACK_REQUIRED_MESSAGE,
+  SAFETY_RETENTION_UNAVAILABLE_MESSAGE,
+} from './openrouterService.ts';
 
 const FALLBACK_AGENTS_FILE_PATH = path.join(process.cwd(), 'custom_agents_store.json');
 const FALLBACK_ASSIGNMENTS_FILE_PATH = path.join(process.cwd(), 'custom_agent_assignments_store.json');
+
+export interface AgentPrivacyAuditEntry {
+  id: string;
+  agentId: string;
+  agentName?: string | null;
+  slotNumber?: number | null;
+  eventType?: 'CREATED' | 'POLICY_CHANGED' | 'DELETED';
+  previousPolicy: AgentDataPrivacyPolicy | null;
+  newPolicy: AgentDataPrivacyPolicy | null;
+  acknowledged: boolean;
+  changedBy: string | null;
+  changedByEmail?: string | null;
+  changedAt: string;
+  reason?: string | null;
+}
+
+function isMissingColumnError(error: any): boolean {
+  if (!error) return false;
+  const msg = String(error.message || '').toLowerCase();
+  const code = String(error.code || '');
+  return (
+    code === '42703' ||
+    code === 'PGRST204' ||
+    (msg.includes('column') && msg.includes('does not exist')) ||
+    msg.includes('schema cache')
+  );
+}
+
+function hydrateAgentPrivacyFields(
+  agent: AgentSlotData,
+  row?: Record<string, any> | null
+): AgentSlotData {
+  const rawPolicy = row?.data_privacy_policy ?? agent.dataPrivacyPolicy;
+  const policy = normalizeDataPrivacyPolicy(rawPolicy);
+  const rawAck =
+    row?.data_privacy_acknowledged !== undefined
+      ? row.data_privacy_acknowledged
+      : agent.dataPrivacyAcknowledged;
+  const acknowledged = policy === 'safety_retention' && rawAck === true;
+
+  return {
+    ...agent,
+    dataPrivacyPolicy: policy,
+    dataPrivacyAcknowledged: acknowledged,
+    dataPrivacyAcknowledgedAt:
+      row?.data_privacy_acknowledged_at ?? agent.dataPrivacyAcknowledgedAt ?? null,
+    dataPrivacyAcknowledgedBy:
+      row?.data_privacy_acknowledged_by ?? agent.dataPrivacyAcknowledgedBy ?? null,
+    dataPrivacyUpdatedAt:
+      row?.data_privacy_updated_at ?? agent.dataPrivacyUpdatedAt ?? null,
+    dataPrivacyUpdatedBy:
+      row?.data_privacy_updated_by ?? agent.dataPrivacyUpdatedBy ?? null,
+  };
+}
+
+export async function getAgentPrivacyAuditLog(
+  agentId: string,
+  supabaseAdmin: SupabaseClient | null
+): Promise<AgentPrivacyAuditEntry[]> {
+  if (!agentId) return [];
+
+  if (!supabaseAdmin) {
+    throw new Error('Supabase indisponível para consultar o histórico de privacidade dos agentes.');
+  }
+
+  const { data, error } = await supabaseAdmin
+    .from('agent_privacy_audit_log')
+    .select('*')
+    .eq('agent_id', agentId)
+    .order('changed_at', { ascending: false })
+    .limit(50);
+
+  if (error) {
+    throw new Error(`Falha ao consultar histórico de privacidade no Supabase: ${error.message}`);
+  }
+
+  return (Array.isArray(data) ? data : []).map((r: any) => ({
+    id: r.id,
+    agentId: r.agent_id,
+    agentName: r.agent_name ?? null,
+    slotNumber: r.slot_number ?? null,
+    eventType: r.event_type || 'POLICY_CHANGED',
+    previousPolicy: r.previous_policy ? normalizeDataPrivacyPolicy(r.previous_policy) : null,
+    newPolicy: r.new_policy ? normalizeDataPrivacyPolicy(r.new_policy) : null,
+    acknowledged: Boolean(r.acknowledged),
+    changedBy: r.changed_by ?? null,
+    changedByEmail: r.changed_by_email ?? null,
+    changedAt: r.changed_at,
+    reason: r.reason ?? null,
+  }));
+}
 
 export interface GlobalAgentAssignment {
   id: string;
@@ -334,12 +431,12 @@ export async function getGlobalAgents(
         const fb = readFallbackAgents().slice(0, 5);
         return await Promise.all(fb.map(async (a) => {
           const av = resolveAvatarForSlot(a.slotNumber, a.avatarUrl, a.avatarId);
-          return {
+          return hydrateAgentPrivacyFields({
             ...a,
             avatarUrl: av.avatarUrl,
             avatarId: av.avatarId,
             capabilities: await getAgentCapabilities(a.id, supabaseAdmin),
-          };
+          });
         }));
       }
       throw new Error(`Falha ao consultar agentes no Supabase: ${error.message}`);
@@ -347,7 +444,7 @@ export async function getGlobalAgents(
 
     return await Promise.all((data || []).map(async (row: any) => {
       const av = resolveAvatarForSlot(row.slot_number, row.avatar_url, row.avatar_id);
-      return {
+      return hydrateAgentPrivacyFields({
         id: row.id,
         slotNumber: row.slot_number,
         name: row.name,
@@ -361,19 +458,19 @@ export async function getGlobalAgents(
         isConfigured: true,
         capabilities: await getAgentCapabilities(row.id, supabaseAdmin),
         updatedAt: row.updated_at,
-      };
+      }, row);
     }));
   }
 
   const fb = readFallbackAgents().slice(0, 5);
   return await Promise.all(fb.map(async (a) => {
     const av = resolveAvatarForSlot(a.slotNumber, a.avatarUrl, a.avatarId);
-    return {
+    return hydrateAgentPrivacyFields({
       ...a,
       avatarUrl: av.avatarUrl,
       avatarId: av.avatarId,
       capabilities: await getAgentCapabilities(a.id, supabaseAdmin),
-    };
+    });
   }));
 }
 
@@ -395,12 +492,12 @@ export async function getGlobalAgentById(
         const found = readFallbackAgents().find((a) => a.id === agentId);
         if (!found) return null;
         const av = resolveAvatarForSlot(found.slotNumber, found.avatarUrl, found.avatarId);
-        return {
+        return hydrateAgentPrivacyFields({
           ...found,
           avatarUrl: av.avatarUrl,
           avatarId: av.avatarId,
           capabilities: await getAgentCapabilities(agentId, supabaseAdmin),
-        };
+        });
       }
       throw new Error(`Falha ao recuperar agente no Supabase: ${error.message}`);
     }
@@ -409,7 +506,7 @@ export async function getGlobalAgentById(
 
     const av = resolveAvatarForSlot(data.slot_number, data.avatar_url, data.avatar_id);
 
-    return {
+    return hydrateAgentPrivacyFields({
       id: data.id,
       slotNumber: data.slot_number,
       name: data.name,
@@ -423,18 +520,18 @@ export async function getGlobalAgentById(
       isConfigured: true,
       capabilities: await getAgentCapabilities(data.id, supabaseAdmin),
       updatedAt: data.updated_at,
-    };
+    }, data);
   }
 
   const found = readFallbackAgents().find((a) => a.id === agentId);
   if (!found) return null;
   const av = resolveAvatarForSlot(found.slotNumber, found.avatarUrl, found.avatarId);
-  return {
+  return hydrateAgentPrivacyFields({
     ...found,
     avatarUrl: av.avatarUrl,
     avatarId: av.avatarId,
     capabilities: await getAgentCapabilities(agentId, supabaseAdmin),
-  };
+  });
 }
 
 export async function saveGlobalAgent(
@@ -453,24 +550,82 @@ export async function saveGlobalAgent(
   const cleanRole = agentData.role.trim().slice(0, 34);
   const nowIso = new Date().toISOString();
 
-  // Validação de catálogo de modelo e compatibilidade com capacidades
-  const rawModelId = agentData.modelId ? String(agentData.modelId).trim() : null;
-  if (rawModelId) {
-    const checkModel = resolveModelInfo(rawModelId);
-    if (!checkModel.isValid) {
-      throw new Error(`Modelo "${rawModelId}" inválido ou não suportado pelo catálogo multiprovedor.`);
-    }
+  const currentAgents = await getGlobalAgents(supabaseAdmin);
+  const existing = currentAgents.find((a) => a.id === agentData.id);
 
-    if (agentData.capabilities) {
-      const capCheck = checkModelCapabilityForAgent(rawModelId, agentData.capabilities);
-      if (!capCheck.isCompatible) {
-        throw new Error(`Incompatibilidade de Modelo: ${capCheck.reason}`);
-      }
+  // Validação rigorosa de privacidade: somente 'max_privacy' (padrão) ou 'safety_retention'
+  if (agentData.dataPrivacyPolicy !== undefined) {
+    const rawPolicy = String(agentData.dataPrivacyPolicy).trim().toLowerCase();
+    if (rawPolicy !== 'max_privacy' && rawPolicy !== 'safety_retention') {
+      throw new Error(
+        `Política de privacidade inválida ("${agentData.dataPrivacyPolicy}"). Apenas 'max_privacy' ou 'safety_retention' são permitidas.`
+      );
     }
   }
 
-  const currentAgents = await getGlobalAgents(supabaseAdmin);
-  const existing = currentAgents.find((a) => a.id === agentData.id);
+  const previousPolicy = normalizeDataPrivacyPolicy(existing?.dataPrivacyPolicy);
+  const previousAcknowledged = Boolean(existing?.dataPrivacyAcknowledged);
+  const nextPolicy: AgentDataPrivacyPolicy =
+    agentData.dataPrivacyPolicy !== undefined
+      ? normalizeDataPrivacyPolicy(agentData.dataPrivacyPolicy)
+      : previousPolicy;
+
+  let nextAcknowledged = false;
+  let nextAcknowledgedAt: string | null = null;
+  let nextAcknowledgedBy: string | null = null;
+
+  if (nextPolicy === 'safety_retention') {
+    if (!isOpenRouterSafetyRetentionValidated()) {
+      throw new Error(SAFETY_RETENTION_UNAVAILABLE_MESSAGE);
+    }
+
+    const explicitlyAcknowledged =
+      agentData.dataPrivacyAcknowledged === true ||
+      (previousPolicy === 'safety_retention' &&
+        previousAcknowledged === true &&
+        agentData.dataPrivacyAcknowledged !== false);
+
+    if (!explicitlyAcknowledged) {
+      throw new Error(SAFETY_RETENTION_ACK_REQUIRED_MESSAGE);
+    }
+
+    nextAcknowledged = true;
+    nextAcknowledgedAt =
+      previousPolicy === 'safety_retention' && existing?.dataPrivacyAcknowledgedAt
+        ? existing.dataPrivacyAcknowledgedAt
+        : nowIso;
+    nextAcknowledgedBy =
+      previousPolicy === 'safety_retention' && existing?.dataPrivacyAcknowledgedBy
+        ? existing.dataPrivacyAcknowledgedBy
+        : adminUserId;
+  }
+
+  const privacyChanged =
+    !existing ||
+    previousPolicy !== nextPolicy ||
+    previousAcknowledged !== nextAcknowledged;
+
+  const nextPrivacyUpdatedAt = privacyChanged ? nowIso : existing?.dataPrivacyUpdatedAt || nowIso;
+  const nextPrivacyUpdatedBy = privacyChanged ? adminUserId : existing?.dataPrivacyUpdatedBy || adminUserId;
+
+  // Validação de catálogo OpenRouter, privacidade do agente e compatibilidade com capacidades
+  const rawModelId = agentData.modelId ? String(agentData.modelId).trim() : null;
+  if (rawModelId) {
+    await ensureOpenRouterCatalogLoaded();
+    const checkModel = resolveModelInfo(rawModelId);
+    if (!checkModel.isValid) {
+      throw new Error(`Modelo "${rawModelId}" inválido ou não disponível no catálogo ativo da OpenRouter.`);
+    }
+
+    const effectiveCaps = agentData.capabilities || existing?.capabilities || getDefaultCapabilities();
+    const capCheck = checkModelCapabilityForAgent(rawModelId, effectiveCaps, {
+      dataPrivacyPolicy: nextPolicy,
+      dataPrivacyAcknowledged: nextAcknowledged,
+    });
+    if (!capCheck.isCompatible) {
+      throw new Error(`Incompatibilidade de Modelo: ${capCheck.reason}`);
+    }
+  }
 
   let targetSlot = agentData.slotNumber || existing?.slotNumber;
 
@@ -505,10 +660,22 @@ export async function saveGlobalAgent(
     isConfigured: true,
     capabilities: getDefaultCapabilities(),
     updatedAt: nowIso,
+    dataPrivacyPolicy: nextPolicy,
+    dataPrivacyAcknowledged: nextAcknowledged,
+    dataPrivacyAcknowledgedAt: nextAcknowledgedAt,
+    dataPrivacyAcknowledgedBy: nextAcknowledgedBy,
+    dataPrivacyUpdatedAt: nextPrivacyUpdatedAt,
+    dataPrivacyUpdatedBy: nextPrivacyUpdatedBy,
   };
 
+  const privacyAuditReason =
+    agentData.dataPrivacyChangeReason?.trim() ||
+    (privacyChanged
+      ? `Alteração administrativa para política "${nextPolicy}"`
+      : null);
+
   if (supabaseAdmin) {
-    const dbRow = {
+    const baseDbRow = {
       id: fullAgent.id,
       slot_number: fullAgent.slotNumber,
       name: fullAgent.name,
@@ -524,7 +691,24 @@ export async function saveGlobalAgent(
       updated_at: nowIso,
     };
 
-    const { error } = await supabaseAdmin.from('custom_agents').upsert(dbRow, { onConflict: 'slot_number' });
+    const dbRowWithPrivacy = {
+      ...baseDbRow,
+      data_privacy_policy: nextPolicy,
+      data_privacy_acknowledged: nextAcknowledged,
+      data_privacy_acknowledged_at: nextAcknowledgedAt,
+      data_privacy_acknowledged_by: nextAcknowledgedBy,
+      data_privacy_updated_at: nextPrivacyUpdatedAt,
+      data_privacy_updated_by: nextPrivacyUpdatedBy,
+      data_privacy_change_reason: privacyAuditReason,
+    };
+
+    const { error } = await supabaseAdmin.from('custom_agents').upsert(dbRowWithPrivacy, { onConflict: 'slot_number' });
+    if (error && isMissingColumnError(error)) {
+      throw new Error(
+        'Migração SQL de privacidade ainda não executada no Supabase (colunas data_privacy_* ausentes).'
+      );
+    }
+
     if (error) {
       throw new Error(`Falha na persistência no Supabase: ${error.message}`);
     }
@@ -537,6 +721,16 @@ export async function saveGlobalAgent(
     fullAgent.capabilities = fullCapabilities;
 
     return fullAgent;
+  }
+
+  if (
+    agentData.dataPrivacyPolicy !== undefined ||
+    agentData.dataPrivacyAcknowledged !== undefined ||
+    Boolean(agentData.dataPrivacyChangeReason?.trim())
+  ) {
+    throw new Error(
+      'Supabase indisponível: não é possível persistir política de privacidade ou registrar auditoria fora do Supabase.'
+    );
   }
 
   if (agentData.capabilities) {
@@ -557,10 +751,23 @@ export async function saveGlobalAgent(
   return fullAgent;
 }
 
+function isMissingFunctionError(error: any): boolean {
+  if (!error) return false;
+  const msg = String(error.message || '').toLowerCase();
+  const code = String(error.code || '');
+  return (
+    code === '42883' ||
+    code === 'PGRST202' ||
+    msg.includes('could not find the function') ||
+    (msg.includes('function') && msg.includes('does not exist'))
+  );
+}
+
 export async function deleteGlobalAgent(
   agentId: string,
   adminUserId: string,
-  supabaseAdmin: SupabaseClient | null
+  supabaseAdmin: SupabaseClient | null,
+  scopedSupabase?: SupabaseClient | null
 ): Promise<boolean> {
   const isAdmin = await checkIsActiveAdmin(adminUserId, supabaseAdmin);
   if (!isAdmin) {
@@ -569,9 +776,42 @@ export async function deleteGlobalAgent(
 
   if (!agentId) return false;
 
-  await deleteAgentCapabilities(agentId, adminUserId, supabaseAdmin);
+  if (scopedSupabase && typeof (scopedSupabase as any).rpc === 'function') {
+    const { data: rpcDeleted, error: rpcError } = await (scopedSupabase as any).rpc(
+      'delete_custom_agent_with_audit',
+      {
+        p_agent_id: agentId,
+        p_reason: 'Agente excluído pelo administrador',
+      }
+    );
+    if (!rpcError) {
+      await deleteAgentCapabilities(agentId, adminUserId, supabaseAdmin);
+      return Boolean(rpcDeleted ?? true);
+    }
+    if (!isMissingFunctionError(rpcError)) {
+      throw new Error(`Falha ao excluir agente no Supabase: ${rpcError.message}`);
+    }
+  }
 
   if (supabaseAdmin) {
+    if (typeof (supabaseAdmin as any).rpc === 'function') {
+      const { data: rpcDeleted, error: rpcError } = await (supabaseAdmin as any).rpc(
+        'delete_custom_agent_as_service_role',
+        {
+          p_agent_id: agentId,
+          p_admin_user_id: adminUserId,
+          p_reason: 'Agente excluído pelo administrador',
+        }
+      );
+      if (!rpcError) {
+        await deleteAgentCapabilities(agentId, adminUserId, supabaseAdmin);
+        return Boolean(rpcDeleted ?? true);
+      }
+      if (!isMissingFunctionError(rpcError)) {
+        throw new Error(`Falha ao excluir agente no Supabase: ${rpcError.message}`);
+      }
+    }
+
     const { error } = await supabaseAdmin
       .from('custom_agents')
       .delete()
@@ -580,8 +820,11 @@ export async function deleteGlobalAgent(
     if (error) {
       throw new Error(`Falha ao excluir agente no Supabase: ${error.message}`);
     }
+    await deleteAgentCapabilities(agentId, adminUserId, supabaseAdmin);
     return true;
   }
+
+  await deleteAgentCapabilities(agentId, adminUserId, null);
 
   const fb = readFallbackAgents();
   const filtered = fb.filter((a) => a.id !== agentId);

@@ -1,48 +1,96 @@
-import { GoogleGenAI } from '@google/genai';
-import OpenAI from 'openai';
 import { loadEnv } from 'vite';
+import {
+  fetchOpenRouterCatalog,
+  getOpenRouterPrivacyCapabilities,
+  getOrFetchOpenRouterCatalog,
+  isOpenRouterConfigured,
+  isOpenRouterRouterModel,
+  isOpenRouterSafetyRetentionValidated,
+  normalizeDataPrivacyPolicy,
+  SAFETY_RETENTION_ACK_REQUIRED_MESSAGE,
+  SAFETY_RETENTION_UNAVAILABLE_MESSAGE,
+  type AgentDataPrivacyPolicy,
+  type ModelPrivacyTier,
+  type OpenRouterCatalogResult,
+  type OpenRouterFreeModelsBreakdown,
+  type OpenRouterPrivacyCapabilities,
+} from './openrouterService.ts';
+
+export type { AgentDataPrivacyPolicy, ModelPrivacyTier, OpenRouterPrivacyCapabilities };
+export { getOpenRouterPrivacyCapabilities };
 
 export type ModelCategory = 'recommended' | 'compatible';
 export type ModelStatus = 'discovered' | 'compatible' | 'operational' | 'unsupported';
 export type SortOrder = 'newest' | 'oldest' | 'alphabetical';
 
+export interface ModelPricingSummary {
+  prompt: string | null;
+  completion: string | null;
+  inputPerMillionUsd: number | null;
+  outputPerMillionUsd: number | null;
+}
+
 export interface ModelCapability {
-  id: string; // Canonical ID, e.g. "gpt-4o", "gemini-1.5-pro"
-  provider: 'openai' | 'google';
+  id: string; // Canonical OpenRouter ID, e.g. "openai/gpt-4o-mini"
+  provider: 'openrouter';
+  developer: string; // Ex: "OpenAI", "Anthropic", "Google", "Meta", "DeepSeek", "Mistral AI"
+  developerSlug: string; // Ex: "openai", "anthropic", "meta-llama"
   displayName: string;
   description?: string;
   category: ModelCategory;
-  supportsTools: boolean | null; // true, false, or null (unknown)
-  supportsThinking: boolean | null; // true, false, or null (unknown)
-  supportsTemperature: boolean | null; // true, false, or null (unknown)
+  isFree: boolean;
+  pricing: ModelPricingSummary;
+  supportsTools: boolean;
+  zdrToolsSupported?: boolean;
+  toolsRestrictedToNonZdr?: boolean;
+  supportsThinking: boolean;
+  supportsTemperature: boolean;
   supportsVision: boolean;
+  supportsPdfInput: boolean;
   supportsPdfReading: boolean;
   supportsStructuredOutput: boolean;
+  auditoriaCompatible: boolean;
+  compatibleForSelection: boolean;
+  ineligibilityReason: string | null;
   contextWindow: number;
   maxFileSizeMb: number;
   maxOutputTokens?: number;
   status: ModelStatus;
-  lastVerifiedAt: string; // ISO date string
-  // Metadados de recência e versão
-  createdAt?: number; // Unix timestamp em segundos (ex: OpenAI created)
-  hasKnownDate: boolean; // true se tiver timestamp confirmado na API oficial
-  dateFormatted: string; // "DD/MM/AAAA" ou "Data não informada"
-  versionScore: number; // Score numérico para ordenação por geração/versão
-  versionLabel?: string; // String de versão oficial se informada (ex: Gemini version)
+  lastVerifiedAt: string;
+  createdAt?: number;
+  hasKnownDate: boolean;
+  dateFormatted: string;
+  versionScore: number;
+  versionLabel?: string;
+  zdrCompatible: boolean | null;
+  zdrProviders: string[];
+  strictZdrProviders?: string[];
+  safetyRetentionProviders?: string[];
+  maxPrivacyCompatible?: boolean | null;
+  safetyRetentionOnly?: boolean;
+  safetyRetentionCompatible?: boolean | null;
+  nonTrainingProven?: boolean;
+  requiresZdrForSafetyRetention?: boolean;
+  privacyTier?: ModelPrivacyTier;
+  maxPrivacyToolsSupported?: boolean;
+  safetyRetentionToolsSupported?: boolean;
+  eligibleForAccount: boolean;
+  supportedParameters: string[];
+  inputModalities: string[];
+  outputModalities: string[];
 }
 
-export interface ProviderCatalogStatus {
-  provider: 'openai' | 'google';
+export interface OpenRouterCatalogStatus {
+  provider: 'openrouter';
   state: 'success' | 'stale_cache' | 'missing_key' | 'rate_limit' | 'network_error' | 'not_checked';
   ok: boolean;
   rawCount: number;
   acceptedCount: number;
-  recommendedCount: number;
-  compatibleCount: number;
-  discardedCount: number;
-  discardReasons: Record<string, number>;
-  sampleDiscarded: Array<{ id: string; reason: string }>;
-  httpStatus?: number;
+  eligibleCount: number;
+  zdrCount: number;
+  freeCount: number;
+  paidCount: number;
+  freeModelsBreakdown?: OpenRouterFreeModelsBreakdown;
   source: 'live_api' | 'cached_real_api' | 'not_configured';
   lastSuccessAt?: string;
   lastCheckedAt: string;
@@ -55,656 +103,523 @@ export interface CatalogState {
   lastFetchedAt: number;
   isStale: boolean;
   lastError?: string;
-  providerStatus: {
-    openai: ProviderCatalogStatus;
-    google: ProviderCatalogStatus;
-  };
+  openrouterStatus: OpenRouterCatalogStatus;
 }
 
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
-
-// Registro de modelos que comprovaram execução operacional bem-sucedida no motor
 const operationalVerifiedModelIds = new Set<string>();
+const openrouterModelsCache = new Map<string, ModelCapability>();
 
-/**
- * Catálogo base oficial de modelos ativos (OpenAI e Google Gemini 2026).
- * Garante disponibilidade permanente para seleção no construtor mesmo sem API key no servidor.
- */
-export const BASELINE_MODELS: ModelCapability[] = [
-  // Google Gemini (Ativos 2026)
-  {
-    id: 'gemini-3.8-flash',
-    provider: 'google',
-    displayName: 'Google Gemini 3.8 Flash',
-    description: 'Modelo multimodal de última geração do Google para raciocínio complexo, agentes autônomos e auditoria.',
-    category: 'recommended',
-    supportsTools: true,
-    supportsThinking: true,
-    supportsTemperature: true,
-    supportsVision: true,
-    supportsPdfReading: true,
-    supportsStructuredOutput: true,
-    contextWindow: 1000000,
-    maxFileSizeMb: 30,
-    maxOutputTokens: 64000,
-    status: 'compatible',
-    lastVerifiedAt: new Date().toISOString(),
-    hasKnownDate: false,
-    dateFormatted: 'Data não informada',
-    versionScore: 38000,
-    versionLabel: '3.8',
-  },
-  {
-    id: 'gemini-2.5-pro',
-    provider: 'google',
-    displayName: 'Google Gemini 2.5 Pro',
-    description: 'Modelo Google Gemini 2.5 Pro multimodal avançado para conversação e ferramentas.',
-    category: 'recommended',
-    supportsTools: true,
-    supportsThinking: true,
-    supportsTemperature: true,
-    supportsVision: true,
-    supportsPdfReading: true,
-    supportsStructuredOutput: true,
-    contextWindow: 1000000,
-    maxFileSizeMb: 30,
-    maxOutputTokens: 8192,
-    status: 'compatible',
-    lastVerifiedAt: new Date().toISOString(),
-    hasKnownDate: false,
-    dateFormatted: 'Data não informada',
-    versionScore: 25000,
-    versionLabel: '2.5',
-  },
-  {
-    id: 'gemini-2.5-flash',
-    provider: 'google',
-    displayName: 'Google Gemini 2.5 Flash',
-    description: 'Modelo Google Gemini 2.5 Flash multimodal ultra-rápido para conversação e ferramentas.',
-    category: 'recommended',
-    supportsTools: true,
-    supportsThinking: false,
-    supportsTemperature: true,
-    supportsVision: true,
-    supportsPdfReading: true,
-    supportsStructuredOutput: true,
-    contextWindow: 1000000,
-    maxFileSizeMb: 30,
-    maxOutputTokens: 8192,
-    status: 'compatible',
-    lastVerifiedAt: new Date().toISOString(),
-    hasKnownDate: false,
-    dateFormatted: 'Data não informada',
-    versionScore: 25000,
-    versionLabel: '2.5',
-  },
-  // OpenAI (Ativos 2026)
-  {
-    id: 'gpt-4o',
-    provider: 'openai',
-    displayName: 'OpenAI GPT-4o',
-    description: 'Modelo multimodal de alta precisão da OpenAI para raciocínio, ferramentas e documentos.',
-    category: 'recommended',
-    supportsTools: true,
-    supportsThinking: false,
-    supportsTemperature: true,
-    supportsVision: true,
-    supportsPdfReading: true,
-    supportsStructuredOutput: true,
-    contextWindow: 128000,
-    maxFileSizeMb: 30,
-    maxOutputTokens: 16384,
-    status: 'compatible',
-    lastVerifiedAt: new Date().toISOString(),
-    hasKnownDate: true,
-    dateFormatted: '13/05/2024',
-    versionScore: 40000,
-  },
-  {
-    id: 'gpt-4o-mini',
-    provider: 'openai',
-    displayName: 'OpenAI GPT-4o Mini',
-    description: 'Modelo leve e eficiente da OpenAI com suporte a ferramentas e visão.',
-    category: 'recommended',
-    supportsTools: true,
-    supportsThinking: false,
-    supportsTemperature: true,
-    supportsVision: true,
-    supportsPdfReading: true,
-    supportsStructuredOutput: true,
-    contextWindow: 128000,
-    maxFileSizeMb: 30,
-    maxOutputTokens: 16384,
-    status: 'compatible',
-    lastVerifiedAt: new Date().toISOString(),
-    hasKnownDate: true,
-    dateFormatted: '18/07/2024',
-    versionScore: 40000,
-  },
-  {
-    id: 'o1',
-    provider: 'openai',
-    displayName: 'OpenAI o1',
-    description: 'Modelo de raciocínio avançado da OpenAI para tarefas complexas.',
-    category: 'recommended',
-    supportsTools: true,
-    supportsThinking: true,
-    supportsTemperature: false,
-    supportsVision: true,
-    supportsPdfReading: true,
-    supportsStructuredOutput: true,
-    contextWindow: 200000,
-    maxFileSizeMb: 30,
-    maxOutputTokens: 100000,
-    status: 'compatible',
-    lastVerifiedAt: new Date().toISOString(),
-    hasKnownDate: true,
-    dateFormatted: '17/12/2024',
-    versionScore: 40000,
-  },
-  {
-    id: 'o3-mini',
-    provider: 'openai',
-    displayName: 'OpenAI o3-mini',
-    description: 'Modelo de raciocínio rápido para código e lógica (sem visão).',
-    category: 'recommended',
-    supportsTools: true,
-    supportsThinking: true,
-    supportsTemperature: false,
-    supportsVision: false,
-    supportsPdfReading: false,
-    supportsStructuredOutput: true,
-    contextWindow: 200000,
-    maxFileSizeMb: 30,
-    maxOutputTokens: 100000,
-    status: 'compatible',
-    lastVerifiedAt: new Date().toISOString(),
-    hasKnownDate: true,
-    dateFormatted: '31/01/2025',
-    versionScore: 30000,
-  },
-  {
-    id: 'gpt-4-turbo',
-    provider: 'openai',
-    displayName: 'OpenAI GPT-4 Turbo',
-    description: 'Modelo GPT-4 Turbo com suporte a visão e ferramentas.',
-    category: 'recommended',
-    supportsTools: true,
-    supportsThinking: false,
-    supportsTemperature: true,
-    supportsVision: true,
-    supportsPdfReading: true,
-    supportsStructuredOutput: true,
-    contextWindow: 128000,
-    maxFileSizeMb: 30,
-    maxOutputTokens: 4096,
-    status: 'compatible',
-    lastVerifiedAt: new Date().toISOString(),
-    hasKnownDate: true,
-    dateFormatted: '09/04/2024',
-    versionScore: 40000,
-  },
-];
+const DEVELOPER_DISPLAY_MAP: Record<string, string> = {
+  openai: 'OpenAI',
+  anthropic: 'Anthropic',
+  google: 'Google',
+  'meta-llama': 'Meta',
+  deepseek: 'DeepSeek',
+  mistralai: 'Mistral AI',
+  qwen: 'Qwen',
+  'x-ai': 'xAI',
+  cohere: 'Cohere',
+  nvidia: 'NVIDIA',
+  microsoft: 'Microsoft',
+  perplexity: 'Perplexity',
+  amazon: 'Amazon',
+  minimax: 'MiniMax',
+  moonshotai: 'Moonshot AI',
+  'z-ai': 'Z.ai',
+  tencent: 'Tencent',
+  inclusionai: 'InclusionAI',
+  nousresearch: 'Nous Research',
+  liquid: 'Liquid AI',
+};
 
-/**
- * Marca um modelo como operacional após uma execução comprovada com sucesso.
- */
-export function markModelAsOperational(modelId?: string): void {
-  if (!modelId) return;
-  const norm = modelId.trim().toLowerCase();
-  operationalVerifiedModelIds.add(norm);
-
-  // Atualiza em memória os modelos do catálogo ativo
-  if (globalCatalogState && Array.isArray(globalCatalogState.models)) {
-    for (const m of globalCatalogState.models) {
-      if (m && m.id && m.id.toLowerCase() === norm) {
-        m.status = 'operational';
-      }
-    }
+export function formatDeveloperDisplayName(slugOrModelId: string): { slug: string; name: string } {
+  const raw = String(slugOrModelId || '').trim();
+  const slashIdx = raw.indexOf('/');
+  const slug = (slashIdx > 0 ? raw.slice(0, slashIdx) : raw || 'unknown')
+    .toLowerCase()
+    .replace(/^~+/, '');
+  if (DEVELOPER_DISPLAY_MAP[slug]) {
+    return { slug, name: DEVELOPER_DISPLAY_MAP[slug] };
   }
+  const formatted = slug
+    .split(/[-_]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(' ');
+  return { slug, name: formatted || slug };
 }
 
-/**
- * Verifica se um modelo tem comprovação de execução operacional.
- */
-export function isModelOperational(modelId?: string): boolean {
-  if (!modelId) return false;
-  return operationalVerifiedModelIds.has(modelId.trim().toLowerCase());
-}
-
-/**
- * Helper para carregar variáveis de ambiente com segurança
- */
 export function getRuntimeEnv(key: string): string {
   let val = (process.env[key] || '').trim();
   if (!val) {
     try {
       const loaded = loadEnv(process.env.NODE_ENV || 'development', process.cwd(), '');
       val = (loaded[key] || '').trim();
-    } catch {}
+    } catch {
+      // ignore env errors
+    }
   }
   return val;
 }
 
-// Estado inicial: Pré-populado com os modelos base oficiais para nunca resultar em catálogo vazio
-let globalCatalogState: CatalogState = {
-  models: [...BASELINE_MODELS],
-  lastFetchedAt: 0,
-  isStale: false,
-  providerStatus: {
-    openai: {
-      provider: 'openai',
-      state: 'not_checked',
-      ok: true,
-      rawCount: BASELINE_MODELS.filter((m) => m.provider === 'openai').length,
-      acceptedCount: BASELINE_MODELS.filter((m) => m.provider === 'openai').length,
-      recommendedCount: BASELINE_MODELS.filter((m) => m.provider === 'openai' && m.category === 'recommended').length,
-      compatibleCount: BASELINE_MODELS.filter((m) => m.provider === 'openai' && m.category === 'compatible').length,
-      discardedCount: 0,
-      discardReasons: {},
-      sampleDiscarded: [],
-      source: 'cached_real_api',
-      lastCheckedAt: new Date().toISOString(),
-      message: 'Catálogo de modelos OpenAI inicializado.',
-    },
-    google: {
-      provider: 'google',
-      state: 'not_checked',
-      ok: true,
-      rawCount: BASELINE_MODELS.filter((m) => m.provider === 'google').length,
-      acceptedCount: BASELINE_MODELS.filter((m) => m.provider === 'google').length,
-      recommendedCount: BASELINE_MODELS.filter((m) => m.provider === 'google' && m.category === 'recommended').length,
-      compatibleCount: BASELINE_MODELS.filter((m) => m.provider === 'google' && m.category === 'compatible').length,
-      discardedCount: 0,
-      discardReasons: {},
-      sampleDiscarded: [],
-      source: 'cached_real_api',
-      lastCheckedAt: new Date().toISOString(),
-      message: 'Catálogo de modelos Google Gemini inicializado.',
-    },
-  },
-};
-
-let activeFetchPromise: Promise<CatalogState> | null = null;
-
-/**
- * Calcula score ordinal para modelos Gemini baseado na geração/versão conhecida
- */
-export function parseGeminiVersionScore(canonicalId: string): number {
-  const lower = canonicalId.toLowerCase();
-  let score = 0;
-
-  if (lower.includes('3.8')) score += 38000;
-  else if (lower.includes('3.7')) score += 37000;
-  else if (lower.includes('3.5')) score += 35000;
-  else if (lower.includes('3.0') || lower.includes('gemini-3')) score += 30000;
-  else if (lower.includes('2.5')) score += 25000;
-  else if (lower.includes('2.0') || lower.includes('2-')) score += 20000;
-  else if (lower.includes('1.5')) score += 15000;
-  else if (lower.includes('1.0') || lower.includes('1-')) score += 10000;
-
-  if (lower.includes('pro')) score += 500;
-  else if (lower.includes('flash')) score += 250;
-
-  if (lower.includes('latest')) score += 100;
-  if (!lower.includes('preview') && !lower.includes('exp')) score += 50;
-
-  return score;
+export function isOpenRouterCanonicalId(modelId?: string): boolean {
+  const clean = String(modelId || '').trim();
+  return clean.includes('/') && !isOpenRouterRouterId(clean);
 }
 
-/**
- * Classifica e valida um modelo retornado pela API da OpenAI.
- * Não inventa status operacional: define 'compatible' a menos que já tenha execução comprovada.
- */
-export function classifyOpenAIModel(rawItem: any): { model: ModelCapability | null; discardReason?: string } {
-  const isObj = rawItem && typeof rawItem === 'object';
-  const id = isObj ? String(rawItem.id || '').trim() : String(rawItem || '').trim();
-  const lower = id.toLowerCase();
+export function isOpenRouterRouterId(modelId?: string): boolean {
+  return isOpenRouterRouterModel(modelId);
+}
 
-  if (!id) {
-    return { model: null, discardReason: 'id_ausente' };
-  }
+function computeIsFreeModel(id: string, pricing: Record<string, any> | undefined): boolean {
+  if (id.toLowerCase().endsWith(':free')) return true;
+  if (!pricing || typeof pricing !== 'object') return false;
+  const inputPrice = pricing.inputPerMillionUsd ?? (pricing.prompt !== undefined && pricing.prompt !== null ? Number(pricing.prompt) : null);
+  const outputPrice = pricing.outputPerMillionUsd ?? (pricing.completion !== undefined && pricing.completion !== null ? Number(pricing.completion) : null);
+  const requestPrice = pricing.request !== undefined && pricing.request !== null && pricing.request !== '' ? Number(pricing.request) : 0;
+  return (
+    inputPrice !== null &&
+    outputPrice !== null &&
+    Number.isFinite(Number(inputPrice)) &&
+    Number.isFinite(Number(outputPrice)) &&
+    Number(inputPrice) === 0 &&
+    Number(outputPrice) === 0 &&
+    (!Number.isFinite(requestPrice) || requestPrice === 0)
+  );
+}
 
-  // 1. Exclusão de modalidades incompatíveis com chat textual/CRM
-  if (lower.includes('embedding') || lower.includes('embed')) {
-    return { model: null, discardReason: 'modalidade_embeddings' };
-  }
-  if (lower.includes('dall-e') || lower.includes('image')) {
-    return { model: null, discardReason: 'modalidade_geracao_imagem' };
-  }
-  if (lower.includes('whisper')) {
-    return { model: null, discardReason: 'modalidade_transcricao_audio' };
-  }
-  if (lower.includes('tts')) {
-    return { model: null, discardReason: 'modalidade_text_to_speech' };
-  }
-  if (lower.includes('audio')) {
-    return { model: null, discardReason: 'modalidade_audio' };
-  }
-  if (lower.includes('realtime')) {
-    return { model: null, discardReason: 'modalidade_realtime_voice' };
-  }
-  if (lower.includes('moderation')) {
-    return { model: null, discardReason: 'modalidade_moderacao' };
-  }
-  if (lower.includes('babbage') || lower.includes('davinci') || lower.includes('curie') || lower.includes('ada')) {
-    return { model: null, discardReason: 'modelo_legado_completion' };
-  }
-  if (lower.includes('similarity') || lower.includes('search') || lower.includes('canary')) {
-    return { model: null, discardReason: 'modelo_especializado_interno' };
-  }
+function parsePricePerMillion(rawVal: unknown): number | null {
+  if (rawVal === null || rawVal === undefined || rawVal === '') return null;
+  const num = Number(rawVal);
+  if (!Number.isFinite(num) || num < 0) return null;
+  return Number((num * 1_000_000).toFixed(6));
+}
 
-  // 2. Exclusão de snapshots antigos descontinuados da OpenAI e modelos fictícios
-  if (lower.startsWith('gpt-5') || lower.startsWith('gpt-6') || lower.includes('ficticio')) {
-    return { model: null, discardReason: 'modelo_ficticio_ou_nao_homologado' };
-  }
+export function mapOpenRouterMetadataToCapability(meta: any): ModelCapability | null {
+  if (!meta || typeof meta !== 'object') return null;
+  const id = String(meta.id || '').trim();
+  if (!id || isOpenRouterRouterId(id)) return null;
 
-  if (
-    lower.includes('-0301') ||
-    lower.includes('-0613') ||
-    lower.includes('-16k') ||
-    lower.includes('-0314') ||
-    lower.includes('-32k') ||
-    lower.includes('vision-preview') ||
-    lower.includes('preview-0')
-  ) {
-    return { model: null, discardReason: 'modelo_descontinuado_ou_snapshot_antigo' };
-  }
+  const { slug: developerSlug, name: developer } = formatDeveloperDisplayName(meta.developer || id);
 
-  // 3. Filtragem de modelos elegíveis para conversação / chat
-  const isGpt = lower.startsWith('gpt-4') || lower.startsWith('gpt-3.5') || lower.startsWith('chatgpt-4');
-  const isO1 = lower.startsWith('o1');
-  const isO3 = lower.startsWith('o3');
-  const isChatGpt = lower.includes('chatgpt');
+  const supportedParams: string[] = Array.isArray(meta.supportedParameters)
+    ? meta.supportedParameters.map((p: unknown) => String(p))
+    : Array.isArray(meta.supported_parameters)
+    ? meta.supported_parameters.map((p: unknown) => String(p))
+    : [];
 
-  if (!isGpt && !isO1 && !isO3 && !isChatGpt) {
-    return { model: null, discardReason: 'nao_e_modelo_chat' };
-  }
+  const inputModalities: string[] = Array.isArray(meta.inputModalities)
+    ? meta.inputModalities.map((m: unknown) => String(m))
+    : Array.isArray(meta.architecture?.input_modalities)
+    ? meta.architecture.input_modalities.map((m: unknown) => String(m))
+    : [];
 
-  const isReasoningModel = isO1 || isO3;
+  const outputModalities: string[] = Array.isArray(meta.outputModalities)
+    ? meta.outputModalities.map((m: unknown) => String(m))
+    : Array.isArray(meta.architecture?.output_modalities)
+    ? meta.architecture.output_modalities.map((m: unknown) => String(m))
+    : [];
 
-  // Capacidades conhecidas com confirmação estrita (sem inferência vaga)
-  const isToolsConfirmed =
-    id === 'gpt-4o' ||
-    id === 'gpt-4o-mini' ||
-    id === 'o1' ||
-    id === 'o3-mini' ||
-    id === 'gpt-4-turbo' ||
-    id === 'gpt-4' ||
-    id === 'gpt-3.5-turbo' ||
-    id === 'chatgpt-4o-latest';
+  const supportsTools =
+    typeof meta.supportsTools === 'boolean'
+      ? meta.supportsTools
+      : supportedParams.includes('tools');
+  const zdrToolsSupported =
+    typeof meta.zdrToolsSupported === 'boolean' ? meta.zdrToolsSupported : supportsTools;
+  const toolsRestrictedToNonZdr = Boolean(meta.toolsRestrictedToNonZdr);
 
-  const supportsTools = isToolsConfirmed ? true : false;
-  const supportsThinking = isReasoningModel;
-  const supportsTemperature = !isReasoningModel;
-  const supportsVision = id === 'gpt-4o' || id === 'gpt-4o-mini' || id === 'o1' || id === 'gpt-4-turbo';
-  // o3-mini é focado em raciocínio de código e lógica em texto; NÃO possui visão multimodal ou leitura de PDFs
-  const supportsPdfReading = supportsVision;
-  const supportsStructuredOutput = id === 'gpt-4o' || id === 'gpt-4o-mini' || id === 'o1' || id === 'o3-mini';
-  const contextWindow = (id === 'gpt-4o' || id === 'gpt-4o-mini' || id === 'o1' || id === 'o3-mini' || id === 'gpt-4-turbo') ? 128000 : 8192;
-  const maxFileSizeMb = 30; // Limite operacional da plataforma Triverus
+  const supportsThinking =
+    typeof meta.supportsReasoning === 'boolean'
+      ? meta.supportsReasoning
+      : supportedParams.includes('reasoning') || supportedParams.includes('include_reasoning');
 
-  // Classificação em Recomendados vs Outros Compatíveis
-  const isSnapshotDated = /-\d{4}-\d{2}-\d{2}$/.test(lower) || /-\d{4,6}$/.test(lower);
-  const isPreview = lower.includes('preview');
+  const supportsTemperature =
+    supportedParams.length === 0 ? true : supportedParams.includes('temperature');
 
-  let category: ModelCategory = 'compatible';
-  if (!isSnapshotDated && !isPreview) {
-    if (
-      id === 'gpt-4o' ||
-      id === 'gpt-4o-mini' ||
-      id === 'o3-mini' ||
-      id === 'o1' ||
-      id === 'gpt-4-turbo'
-    ) {
-      category = 'recommended';
-    }
-  }
+  const supportsStructuredOutput =
+    typeof meta.supportsStructuredOutputs === 'boolean'
+      ? meta.supportsStructuredOutputs
+      : supportedParams.includes('structured_outputs') || supportedParams.includes('response_format');
 
-  let displayName = `OpenAI ${id}`;
-  if (id === 'gpt-4o') displayName = 'OpenAI GPT-4o';
-  else if (id === 'gpt-4o-mini') displayName = 'OpenAI GPT-4o Mini';
-  else if (id === 'gpt-4-turbo') displayName = 'OpenAI GPT-4 Turbo';
-  else if (id === 'gpt-4') displayName = 'OpenAI GPT-4';
-  else if (id === 'gpt-3.5-turbo') displayName = 'OpenAI GPT-3.5 Turbo';
-  else if (id === 'o1') displayName = 'OpenAI o1';
-  else if (id === 'o3-mini') displayName = 'OpenAI o3-mini';
-  else if (id === 'chatgpt-4o-latest') displayName = 'ChatGPT 4o Latest';
+  const supportsVision = inputModalities.includes('image');
+  const supportsPdfInput = typeof meta.supportsPdfInput === 'boolean'
+    ? meta.supportsPdfInput
+    : inputModalities.includes('file');
 
-  // Recência: Campo created retornado pela API da OpenAI (timestamp em segundos)
-  const createdRaw = isObj && typeof rawItem.created === 'number' ? rawItem.created : undefined;
-  const hasKnownDate = typeof createdRaw === 'number' && createdRaw > 0;
+  const rawPricing = meta.pricing && typeof meta.pricing === 'object' ? meta.pricing : {};
+  const inputPerMillionUsd =
+    typeof rawPricing.inputPerMillionUsd === 'number'
+      ? rawPricing.inputPerMillionUsd
+      : parsePricePerMillion(rawPricing.prompt);
+  const outputPerMillionUsd =
+    typeof rawPricing.outputPerMillionUsd === 'number'
+      ? rawPricing.outputPerMillionUsd
+      : parsePricePerMillion(rawPricing.completion);
+
+  const pricing: ModelPricingSummary = {
+    prompt: rawPricing.prompt !== undefined && rawPricing.prompt !== null ? String(rawPricing.prompt) : null,
+    completion: rawPricing.completion !== undefined && rawPricing.completion !== null ? String(rawPricing.completion) : null,
+    inputPerMillionUsd,
+    outputPerMillionUsd,
+  };
+
+  const isFree =
+    typeof meta.isFree === 'boolean'
+      ? meta.isFree
+      : computeIsFreeModel(id, { ...rawPricing, inputPerMillionUsd, outputPerMillionUsd });
+
+  const eligibleForAccount = typeof meta.eligibleForAccount === 'boolean' ? meta.eligibleForAccount : true;
+  const zdrProviders: string[] = Array.isArray(meta.zdrProviders) ? meta.zdrProviders.map(String) : [];
+  const safetyRetentionOnly = Boolean(meta.safetyRetentionOnly);
+  const rawZdrCompatible: boolean | null = meta.zdrCompatible ?? null;
+  const maxPrivacyCompatible: boolean | null =
+    typeof meta.maxPrivacyCompatible === 'boolean'
+      ? meta.maxPrivacyCompatible
+      : safetyRetentionOnly
+      ? false
+      : rawZdrCompatible;
+  const zdrCompatible: boolean | null = maxPrivacyCompatible;
+  const strictZdrProviders: string[] = Array.isArray(meta.strictZdrProviders)
+    ? meta.strictZdrProviders.map(String)
+    : maxPrivacyCompatible === true
+    ? zdrProviders
+    : [];
+  const safetyRetentionProviders: string[] = Array.isArray(meta.safetyRetentionProviders)
+    ? meta.safetyRetentionProviders.map(String)
+    : safetyRetentionOnly
+    ? zdrProviders
+    : [];
+  const safetyRetentionCompatible: boolean | null =
+    typeof meta.safetyRetentionCompatible === 'boolean'
+      ? meta.safetyRetentionCompatible
+      : maxPrivacyCompatible === null
+      ? null
+      : Boolean(maxPrivacyCompatible === true || safetyRetentionOnly);
+  const nonTrainingProven =
+    typeof meta.nonTrainingProven === 'boolean'
+      ? meta.nonTrainingProven
+      : Boolean(maxPrivacyCompatible === true || safetyRetentionOnly);
+  const requiresZdrForSafetyRetention =
+    typeof meta.requiresZdrForSafetyRetention === 'boolean'
+      ? meta.requiresZdrForSafetyRetention
+      : safetyRetentionProviders.length > 0;
+  const privacyTier: ModelPrivacyTier =
+    meta.privacyTier ||
+    (maxPrivacyCompatible === true
+      ? 'max_privacy'
+      : safetyRetentionOnly
+      ? 'safety_retention'
+      : 'incompatible');
+  const maxPrivacyToolsSupported =
+    typeof meta.maxPrivacyToolsSupported === 'boolean'
+      ? meta.maxPrivacyToolsSupported
+      : maxPrivacyCompatible === true
+      ? supportsTools
+      : false;
+  const safetyRetentionToolsSupported =
+    typeof meta.safetyRetentionToolsSupported === 'boolean'
+      ? meta.safetyRetentionToolsSupported
+      : supportsTools;
+
+  const createdRaw = typeof meta.created === 'number' && meta.created > 0 ? meta.created : undefined;
+  const hasKnownDate = typeof createdRaw === 'number';
   const dateFormatted = hasKnownDate
     ? new Date(createdRaw! * 1000).toLocaleDateString('pt-BR')
     : 'Data não informada';
 
-  // Status: Somente operacional se houver comprovação de execução no motor
-  const status: ModelStatus = isModelOperational(id) ? 'operational' : 'compatible';
+  const contextWindow =
+    typeof meta.contextLength === 'number' && meta.contextLength > 0
+      ? meta.contextLength
+      : typeof meta.context_length === 'number' && meta.context_length > 0
+      ? meta.context_length
+      : 128000;
+
+  const maxOutputTokens =
+    typeof meta.maxCompletionTokens === 'number' && meta.maxCompletionTokens > 0
+      ? meta.maxCompletionTokens
+      : 4096;
+
+  const compatibleForSelection = eligibleForAccount === true && maxPrivacyCompatible === true;
+  const auditoriaCompatible = compatibleForSelection && maxPrivacyToolsSupported === true;
+
+  let ineligibilityReason: string | null = null;
+  if (!eligibleForAccount) {
+    ineligibilityReason = 'Modelo não liberado para a chave/política atual da conta.';
+  } else if (safetyRetentionOnly) {
+    ineligibilityReason =
+      'Modelo realiza retenção temporária de segurança pelo provedor (incompatível com Privacidade Máxima).';
+  } else if (maxPrivacyCompatible !== true) {
+    ineligibilityReason =
+      'Modelo sem provedores com privacidade Zero Data Retention (ZDR) exigida pela Triverus.';
+  }
 
   return {
-    model: {
-      id,
-      provider: 'openai',
-      displayName,
-      description: isReasoningModel
-        ? 'Modelo OpenAI com raciocínio lógico profundo.'
-        : 'Modelo OpenAI multimodal para conversação e ferramentas.',
-      category,
-      supportsTools,
-      supportsThinking,
-      supportsTemperature,
-      supportsVision,
-      supportsPdfReading,
-      supportsStructuredOutput,
-      contextWindow,
-      maxFileSizeMb,
-      maxOutputTokens: isReasoningModel ? 8192 : 4096,
-      status,
-      lastVerifiedAt: new Date().toISOString(),
-      createdAt: createdRaw,
-      hasKnownDate,
-      dateFormatted,
-      versionScore: createdRaw || 0,
-      versionLabel: isObj && rawItem.object ? String(rawItem.object) : undefined,
-    },
+    id,
+    provider: 'openrouter',
+    developer,
+    developerSlug,
+    displayName: String(meta.name || id),
+    description: typeof meta.description === 'string' ? meta.description : '',
+    category: compatibleForSelection && supportsTools && !isFree ? 'recommended' : 'compatible',
+    isFree,
+    pricing,
+    supportsTools,
+    zdrToolsSupported,
+    toolsRestrictedToNonZdr,
+    supportsThinking,
+    supportsTemperature,
+    supportsVision,
+    supportsPdfInput,
+    // Leitura multimodal direta de PDF sem plugins externos permanece false até homologação explícita;
+    // Auditoria opera com busca indexada (search_document_content / read_document_section / search_auditoria_memorias) + extração no backend.
+    supportsPdfReading: false,
+    supportsStructuredOutput,
+    auditoriaCompatible,
+    compatibleForSelection,
+    ineligibilityReason,
+    contextWindow,
+    maxFileSizeMb: 30,
+    maxOutputTokens,
+    status: !compatibleForSelection
+      ? 'unsupported'
+      : isModelOperational(id)
+      ? 'operational'
+      : 'compatible',
+    lastVerifiedAt: new Date().toISOString(),
+    createdAt: createdRaw,
+    hasKnownDate,
+    dateFormatted,
+    versionScore: createdRaw || 0,
+    zdrCompatible,
+    zdrProviders,
+    strictZdrProviders,
+    safetyRetentionProviders,
+    maxPrivacyCompatible,
+    safetyRetentionOnly,
+    safetyRetentionCompatible,
+    nonTrainingProven,
+    requiresZdrForSafetyRetention,
+    privacyTier,
+    maxPrivacyToolsSupported,
+    safetyRetentionToolsSupported,
+    eligibleForAccount,
+    supportedParameters: supportedParams,
+    inputModalities,
+    outputModalities,
   };
 }
 
-/**
- * Classifica e valida um modelo retornado pela API do Google Gemini.
- * Não inventa timestamps: mantém 'Data não informada' e utiliza versionScore oficial.
- * Não inventa status operacional: define 'compatible' a menos que já tenha execução comprovada.
- */
-export function classifyGeminiModel(rawModel: any): { model: ModelCapability | null; discardReason?: string } {
-  const rawName = String(rawModel?.name || rawModel?.id || '').trim();
-  const canonicalId = rawName.startsWith('models/') ? rawName.slice(7) : rawName;
-  const lower = canonicalId.toLowerCase();
-
-  if (!canonicalId) {
-    return { model: null, discardReason: 'id_ausente' };
+export function syncOpenRouterCatalogToModels(
+  catalogResult: { ok?: boolean; models?: any[] } | null | undefined
+): number {
+  if (!catalogResult || !Array.isArray(catalogResult.models)) return 0;
+  openrouterModelsCache.clear();
+  let count = 0;
+  for (const meta of catalogResult.models) {
+    const cap = mapOpenRouterMetadataToCapability(meta);
+    if (cap) {
+      openrouterModelsCache.set(cap.id.toLowerCase(), cap);
+      count++;
+    }
   }
+  return count;
+}
 
-  // 1. Exclusão expressa de modelos de robótica e streaming físico
-  if (lower.includes('robotics') || lower.includes('robot')) {
-    return { model: null, discardReason: 'modalidade_especializada_robotica' };
-  }
+export function registerOpenRouterModelsForTesting(models: Array<Partial<ModelCapability> & { id: string }>): void {
+  for (const item of models) {
+    if (!item || !item.id || isOpenRouterRouterId(item.id)) continue;
+    const id = item.id.trim();
+    const norm = id.toLowerCase();
+    const { slug: developerSlug, name: developer } = formatDeveloperDisplayName(item.developer || id);
+    const eligibleForAccount = item.eligibleForAccount ?? true;
+    const safetyRetentionOnly = Boolean(item.safetyRetentionOnly);
+    const zdrCompatible = item.zdrCompatible ?? (safetyRetentionOnly ? false : true);
+    const maxPrivacyCompatible =
+      typeof item.maxPrivacyCompatible === 'boolean'
+        ? item.maxPrivacyCompatible
+        : safetyRetentionOnly
+        ? false
+        : zdrCompatible;
+    const safetyRetentionCompatible =
+      typeof item.safetyRetentionCompatible === 'boolean'
+        ? item.safetyRetentionCompatible
+        : Boolean(maxPrivacyCompatible === true || safetyRetentionOnly);
+    const nonTrainingProven =
+      typeof item.nonTrainingProven === 'boolean'
+        ? item.nonTrainingProven
+        : Boolean(maxPrivacyCompatible === true || safetyRetentionOnly);
+    const privacyTier: ModelPrivacyTier =
+      item.privacyTier ||
+      (maxPrivacyCompatible === true
+        ? 'max_privacy'
+        : safetyRetentionOnly
+        ? 'safety_retention'
+        : 'incompatible');
+    const supportsTools = item.supportsTools ?? false;
+    const maxPrivacyToolsSupported =
+      typeof item.maxPrivacyToolsSupported === 'boolean'
+        ? item.maxPrivacyToolsSupported
+        : maxPrivacyCompatible === true
+        ? supportsTools
+        : false;
+    const safetyRetentionToolsSupported =
+      typeof item.safetyRetentionToolsSupported === 'boolean'
+        ? item.safetyRetentionToolsSupported
+        : supportsTools;
+    const zdrProviders = item.zdrProviders || [];
+    const strictZdrProviders =
+      item.strictZdrProviders || (maxPrivacyCompatible === true ? (zdrProviders.length > 0 ? zdrProviders : ['verified-zdr']) : []);
+    const safetyRetentionProviders =
+      item.safetyRetentionProviders || (safetyRetentionOnly ? (zdrProviders.length > 0 ? zdrProviders : ['verified-safety']) : []);
+    const compatibleForSelection = eligibleForAccount === true && maxPrivacyCompatible === true;
+    const isFree = item.isFree ?? id.toLowerCase().endsWith(':free');
 
-  // 2. Exclusão de outras modalidades incompatíveis
-  if (lower.includes('embedding') || lower.includes('embed')) {
-    return { model: null, discardReason: 'modalidade_embeddings' };
-  }
-  if (lower.includes('imagen') || lower.includes('imagegeneration')) {
-    return { model: null, discardReason: 'modalidade_geracao_imagem' };
-  }
-  if (lower.includes('aqa')) {
-    return { model: null, discardReason: 'modalidade_aqa' };
-  }
-  if (lower.includes('tts') || lower.includes('audio') || lower.includes('bidi') || lower.includes('live-streaming') || lower.includes('realtime')) {
-    return { model: null, discardReason: 'modalidade_audio_realtime' };
-  }
-  if (lower.includes('computer-use')) {
-    return { model: null, discardReason: 'modalidade_computer_use' };
-  }
-  if (lower.includes('medlm') || lower.includes('med-')) {
-    return { model: null, discardReason: 'modalidade_medica_fechada' };
-  }
+    let ineligibilityReason: string | null = item.ineligibilityReason ?? null;
+    if (!ineligibilityReason) {
+      if (!eligibleForAccount) {
+        ineligibilityReason = 'Modelo não elegível para a conta OpenRouter.';
+      } else if (safetyRetentionOnly) {
+        ineligibilityReason = 'Modelo requer retenção temporária de segurança.';
+      } else if (maxPrivacyCompatible !== true) {
+        ineligibilityReason = 'Modelo sem suporte a Zero Data Retention (ZDR).';
+      }
+    }
 
-  // 3. Validação de métodos suportados
-  const methods: string[] = Array.isArray(rawModel?.supportedGenerationMethods)
-    ? rawModel.supportedGenerationMethods
-    : Array.isArray(rawModel?.supportedActions)
-    ? rawModel.supportedActions
-    : ['generateContent'];
-
-  if (methods.length > 0 && !methods.includes('generateContent')) {
-    return { model: null, discardReason: 'nao_suporta_generate_content' };
+    const full: ModelCapability = {
+      id,
+      provider: 'openrouter',
+      developer: item.developer || developer,
+      developerSlug: item.developerSlug || developerSlug,
+      displayName: item.displayName || id,
+      description: item.description || '',
+      category: item.category || (compatibleForSelection && supportsTools ? 'recommended' : 'compatible'),
+      isFree,
+      pricing: item.pricing || {
+        prompt: isFree ? '0' : null,
+        completion: isFree ? '0' : null,
+        inputPerMillionUsd: isFree ? 0 : null,
+        outputPerMillionUsd: isFree ? 0 : null,
+      },
+      supportsTools,
+      maxPrivacyToolsSupported,
+      safetyRetentionToolsSupported,
+      supportsThinking: item.supportsThinking ?? false,
+      supportsTemperature: item.supportsTemperature ?? true,
+      supportsVision: item.supportsVision ?? false,
+      supportsPdfInput: item.supportsPdfInput ?? false,
+      supportsPdfReading: item.supportsPdfReading ?? false,
+      supportsStructuredOutput: item.supportsStructuredOutput ?? false,
+      auditoriaCompatible: item.auditoriaCompatible ?? (compatibleForSelection && maxPrivacyToolsSupported),
+      compatibleForSelection,
+      ineligibilityReason,
+      contextWindow: item.contextWindow ?? 128000,
+      maxFileSizeMb: item.maxFileSizeMb ?? 30,
+      maxOutputTokens: item.maxOutputTokens ?? 4096,
+      status: item.status || (compatibleForSelection ? 'compatible' : 'unsupported'),
+      lastVerifiedAt: item.lastVerifiedAt || new Date().toISOString(),
+      hasKnownDate: item.hasKnownDate ?? false,
+      dateFormatted: item.dateFormatted || 'Data não informada',
+      versionScore: item.versionScore ?? 0,
+      zdrCompatible,
+      zdrProviders,
+      strictZdrProviders,
+      safetyRetentionProviders,
+      maxPrivacyCompatible,
+      safetyRetentionOnly,
+      safetyRetentionCompatible,
+      nonTrainingProven,
+      requiresZdrForSafetyRetention:
+        item.requiresZdrForSafetyRetention ?? safetyRetentionProviders.length > 0,
+      privacyTier,
+      eligibleForAccount,
+      supportedParameters: item.supportedParameters || [],
+      inputModalities: item.inputModalities || ['text'],
+      outputModalities: item.outputModalities || ['text'],
+    };
+    openrouterModelsCache.set(norm, full);
   }
+}
 
-  // 4. Verificação de família compatível (Gemini)
-  if (!lower.includes('gemini')) {
-    return { model: null, discardReason: 'nao_e_familia_gemini' };
-  }
+export function clearOpenRouterModelsForTesting(): void {
+  openrouterModelsCache.clear();
+  globalCatalogState = createInitialEmptyCatalogState();
+}
 
-  // 5. Exclusão de modelos fictícios ou não homologados
-  if (/gemini-[4-9]/.test(lower) || lower.includes('argon') || lower.includes('ficticio')) {
-    return { model: null, discardReason: 'modelo_ficticio_ou_nao_homologado' };
-  }
+export function markModelAsOperational(modelId?: string): void {
+  if (!modelId) return;
+  const norm = modelId.trim().toLowerCase();
+  operationalVerifiedModelIds.add(norm);
 
-  // 6. Exclusão de modelos descontinuados ou encerrados (Gemini 1.0, 1.5, 2.0 encerrado em 01/06/2026)
-  const isDeprecatedOrShutdown =
-    lower.includes('gemini-1.0') ||
-    lower.includes('gemini-1.5') ||
-    lower.includes('gemini-2.0') ||
-    lower.includes('ultra') ||
-    lower.includes('-exp') ||
-    lower.includes('-preview-') ||
-    lower.includes('preview-0') ||
-    lower.includes('-001') ||
-    lower.includes('thinking-exp');
-
-  if (isDeprecatedOrShutdown) {
-    return { model: null, discardReason: 'modelo_descontinuado_ou_snapshot_antigo' };
-  }
-
-  const supportsThinking =
-    lower.includes('3.') ||
-    lower.includes('2.5') ||
-    lower.includes('thinking') ||
-    lower.includes('pro');
-
-  const isExperimentalOrDated = lower.includes('-exp') || lower.includes('-preview') || /-\d{4}/.test(lower);
-
-  let category: ModelCategory = 'compatible';
-  if (!isExperimentalOrDated) {
-    if (
-      canonicalId === 'gemini-3.8-flash' ||
-      canonicalId === 'gemini-2.5-pro' ||
-      canonicalId === 'gemini-2.5-flash'
-    ) {
-      category = 'recommended';
+  if (globalCatalogState && Array.isArray(globalCatalogState.models)) {
+    for (const m of globalCatalogState.models) {
+      if (m && m.id && m.id.toLowerCase() === norm && m.compatibleForSelection) {
+        m.status = 'operational';
+      }
     }
   }
 
-  let displayName = `Google ${canonicalId}`;
-  if (canonicalId === 'gemini-3.8-flash') displayName = 'Google Gemini 3.8 Flash';
-  else if (canonicalId === 'gemini-2.5-pro') displayName = 'Google Gemini 2.5 Pro';
-  else if (canonicalId === 'gemini-2.5-flash') displayName = 'Google Gemini 2.5 Flash';
+  const orModel = openrouterModelsCache.get(norm);
+  if (orModel && orModel.compatibleForSelection) {
+    orModel.status = 'operational';
+  }
+}
 
-  // VersionScore baseado na identificação e versão oficial do modelo
-  const versionScore = parseGeminiVersionScore(canonicalId);
-  const versionLabel = rawModel?.version ? String(rawModel.version) : undefined;
+export function isModelOperational(modelId?: string): boolean {
+  if (!modelId) return false;
+  return operationalVerifiedModelIds.has(modelId.trim().toLowerCase());
+}
 
-  // Status: Somente operacional se houver comprovação de execução no motor
-  const status: ModelStatus = isModelOperational(canonicalId) ? 'operational' : 'compatible';
-  const isG38 = canonicalId === 'gemini-3.8-flash' || lower.includes('3.8');
-
+function createInitialEmptyCatalogState(): CatalogState {
   return {
-    model: {
-      id: canonicalId,
-      provider: 'google',
-      displayName,
-      description: isG38
-        ? 'Modelo multimodal de última geração do Google para raciocínio complexo, agentes autônomos e auditoria.'
-        : 'Modelo Google Gemini multimodal oficial para conversação e ferramentas.',
-      category,
-      supportsTools: true,
-      supportsThinking,
-      supportsTemperature: true,
-      supportsVision: true,
-      supportsPdfReading: true,
-      supportsStructuredOutput: true,
-      contextWindow: 1000000,
-      maxFileSizeMb: 30, // Limite operacional da plataforma Triverus
-      maxOutputTokens: isG38 ? 64000 : 8192,
-      status,
-      lastVerifiedAt: new Date().toISOString(),
-      hasKnownDate: false,
-      dateFormatted: 'Data não informada',
-      versionScore,
-      versionLabel,
+    models: [],
+    lastFetchedAt: 0,
+    isStale: false,
+    openrouterStatus: {
+      provider: 'openrouter',
+      state: 'not_checked',
+      ok: false,
+      rawCount: 0,
+      acceptedCount: 0,
+      eligibleCount: 0,
+      zdrCount: 0,
+      freeCount: 0,
+      paidCount: 0,
+      source: 'not_configured',
+      lastCheckedAt: new Date().toISOString(),
+      message: 'Catálogo OpenRouter ainda não sincronizado.',
     },
   };
 }
 
-/**
- * Ordena modelos respeitando as diretrizes:
- * - 'newest': Mais recentes primeiro (por timestamp created da OpenAI, e por versionScore para Gemini)
- * - 'oldest': Mais antigos primeiro
- * - 'alphabetical': Ordem alfabética por displayName
- */
+let globalCatalogState: CatalogState = createInitialEmptyCatalogState();
+let activeFetchPromise: Promise<CatalogState> | null = null;
+
 export function sortCatalogModels(models: ModelCapability[], order: SortOrder = 'newest'): ModelCapability[] {
   const list = [...models];
 
   list.sort((a, b) => {
+    // Elegíveis ZDR com suporte a tools sempre antes de incompatíveis
+    if (a.compatibleForSelection !== b.compatibleForSelection) {
+      return a.compatibleForSelection ? -1 : 1;
+    }
+
     if (order === 'alphabetical') {
       return (a.displayName || a.id).localeCompare(b.displayName || b.id);
     }
 
     if (order === 'newest') {
-      // Se ambos tiverem createdAt (ex: OpenAI)
-      if (typeof a.createdAt === 'number' && typeof b.createdAt === 'number') {
-        if (b.createdAt !== a.createdAt) {
-          return b.createdAt - a.createdAt;
-        }
+      if (typeof a.createdAt === 'number' && typeof b.createdAt === 'number' && b.createdAt !== a.createdAt) {
+        return b.createdAt - a.createdAt;
       }
-
-      // Se ambos forem do mesmo provedor sem createdAt (ex: Gemini), usa versionScore
-      if (a.provider === 'google' && b.provider === 'google') {
-        if (b.versionScore !== a.versionScore) {
-          return b.versionScore - a.versionScore;
-        }
-      }
-
-      // Se ambos forem OpenAI mas um sem createdAt, prioriza quem tem data
       if (typeof a.createdAt === 'number' && typeof b.createdAt !== 'number') return -1;
       if (typeof a.createdAt !== 'number' && typeof b.createdAt === 'number') return 1;
-
-      // Desempate por versionScore ou alfabético
-      if (b.versionScore !== a.versionScore) {
-        return b.versionScore - a.versionScore;
-      }
       return (a.displayName || a.id).localeCompare(b.displayName || b.id);
     }
 
     if (order === 'oldest') {
-      // Inverso de newest
-      if (typeof a.createdAt === 'number' && typeof b.createdAt === 'number') {
-        if (a.createdAt !== b.createdAt) {
-          return a.createdAt - b.createdAt;
-        }
-      }
-
-      if (a.provider === 'google' && b.provider === 'google') {
-        if (a.versionScore !== b.versionScore) {
-          return a.versionScore - b.versionScore;
-        }
-      }
-
-      if (typeof a.createdAt === 'number' && typeof b.createdAt !== 'number') return 1;
-      if (typeof a.createdAt !== 'number' && typeof b.createdAt === 'number') return -1;
-
-      if (a.versionScore !== b.versionScore) {
-        return a.versionScore - b.versionScore;
+      if (typeof a.createdAt === 'number' && typeof b.createdAt === 'number' && a.createdAt !== b.createdAt) {
+        return a.createdAt - b.createdAt;
       }
       return (a.displayName || a.id).localeCompare(b.displayName || b.id);
     }
@@ -715,371 +630,139 @@ export function sortCatalogModels(models: ModelCapability[], order: SortOrder = 
   return list;
 }
 
-/**
- * Consulta a API oficial da OpenAI com credenciais reais.
- */
-export async function fetchOpenAIApiModels(): Promise<{
-  models: ModelCapability[];
-  status: ProviderCatalogStatus;
-}> {
-  const apiKey = getRuntimeEnv('OPENAI_API_KEY');
+function buildStateFromOpenRouterResult(orResult: OpenRouterCatalogResult): CatalogState {
+  const now = Date.now();
   const nowIso = new Date().toISOString();
 
-  if (!apiKey) {
+  if (!orResult.keyConfigured) {
     return {
-      models: [],
-      status: {
-        provider: 'openai',
+      models: globalCatalogState.models || [],
+      lastFetchedAt: now,
+      isStale: true,
+      lastError: 'OPENROUTER_API_KEY não configurada no servidor.',
+      openrouterStatus: {
+        provider: 'openrouter',
         state: 'missing_key',
         ok: false,
         rawCount: 0,
-        acceptedCount: 0,
-        recommendedCount: 0,
-        compatibleCount: 0,
-        discardedCount: 0,
-        discardReasons: {},
-        sampleDiscarded: [],
-        source: 'not_configured',
+        acceptedCount: globalCatalogState.models.length,
+        eligibleCount: 0,
+        zdrCount: 0,
+        freeCount: 0,
+        paidCount: 0,
+        source: globalCatalogState.models.length > 0 ? 'cached_real_api' : 'not_configured',
         lastCheckedAt: nowIso,
-        message: 'OpenAI não configurada (OPENAI_API_KEY ausente no servidor).',
-        errorDetail: 'Chave de API da OpenAI não configurada nas variáveis de ambiente.',
+        message: 'OPENROUTER_API_KEY ausente no servidor. Configure a chave nos Secrets/Variáveis de ambiente.',
+        errorDetail: orResult.error,
       },
     };
   }
 
-  try {
-    const openai = new OpenAI({ apiKey, timeout: 15000 });
-    const response = await openai.models.list();
-    const rawList = response && Array.isArray(response.data) ? response.data : [];
-
-    const parsed: ModelCapability[] = [];
-    const discardReasons: Record<string, number> = {};
-    const sampleDiscarded: Array<{ id: string; reason: string }> = [];
-
-    for (const item of rawList) {
-      const { model, discardReason } = classifyOpenAIModel(item);
-      if (model) {
-        if (!parsed.some((m) => m.id === model.id)) {
-          parsed.push(model);
-        }
-      } else if (discardReason) {
-        discardReasons[discardReason] = (discardReasons[discardReason] || 0) + 1;
-        if (sampleDiscarded.length < 10) {
-          sampleDiscarded.push({ id: item?.id || 'desconhecido', reason: discardReason });
-        }
-      }
-    }
-
-    // Ordenação padrão: Mais recentes primeiro
-    const sorted = sortCatalogModels(parsed, 'newest');
-
-    const recommendedCount = sorted.filter((m) => m.category === 'recommended').length;
-    const compatibleCount = sorted.filter((m) => m.category === 'compatible').length;
+  if (!orResult.ok) {
+    const prevModels = globalCatalogState.models || [];
+    const statusCode = orResult.endpointsChecked?.userModels?.status;
+    const isRateLimit = statusCode === 429;
 
     return {
-      models: sorted,
-      status: {
-        provider: 'openai',
-        state: 'success',
-        ok: true,
-        rawCount: rawList.length,
-        acceptedCount: sorted.length,
-        recommendedCount,
-        compatibleCount,
-        discardedCount: rawList.length - sorted.length,
-        discardReasons,
-        sampleDiscarded,
-        httpStatus: 200,
-        source: 'live_api',
-        lastSuccessAt: nowIso,
-        lastCheckedAt: nowIso,
-        message: `API OpenAI consultada com sucesso (${sorted.length} modelos compatíveis).`,
-      },
-    };
-  } catch (err: any) {
-    const isRateLimit = err?.status === 429 || String(err?.message || '').includes('rate');
-    const state = isRateLimit ? 'rate_limit' : 'network_error';
-    const message = isRateLimit
-      ? 'Limite de requisições excedido na API da OpenAI (HTTP 429).'
-      : `Falha ao consultar API OpenAI: ${err?.message || 'Erro de conexão'}`;
-
-    return {
-      models: [],
-      status: {
-        provider: 'openai',
-        state,
+      models: prevModels,
+      lastFetchedAt: now,
+      isStale: true,
+      lastError: orResult.error || 'Falha ao consultar a API da OpenRouter.',
+      openrouterStatus: {
+        provider: 'openrouter',
+        state: prevModels.length > 0 ? 'stale_cache' : isRateLimit ? 'rate_limit' : 'network_error',
         ok: false,
-        rawCount: 0,
-        acceptedCount: 0,
-        recommendedCount: 0,
-        compatibleCount: 0,
-        discardedCount: 0,
-        discardReasons: {},
-        sampleDiscarded: [],
-        httpStatus: err?.status,
-        source: 'not_configured',
+        rawCount: orResult.generalCount || 0,
+        acceptedCount: prevModels.length,
+        eligibleCount: prevModels.filter((m) => m.eligibleForAccount).length,
+        zdrCount: prevModels.filter((m) => m.zdrCompatible === true).length,
+        freeCount: prevModels.filter((m) => m.isFree).length,
+        paidCount: prevModels.filter((m) => !m.isFree).length,
+        source: prevModels.length > 0 ? 'cached_real_api' : 'not_configured',
         lastCheckedAt: nowIso,
-        message,
-        errorDetail: err?.message,
+        message:
+          prevModels.length > 0
+            ? `Falha temporária na OpenRouter. Exibindo ${prevModels.length} modelos reais em cache.`
+            : `Falha ao consultar OpenRouter: ${orResult.error || 'Erro de comunicação'}`,
+        errorDetail: orResult.error,
       },
     };
   }
+
+  syncOpenRouterCatalogToModels(orResult);
+  const mappedModels = sortCatalogModels(Array.from(openrouterModelsCache.values()), 'newest');
+
+  const eligibleCount = mappedModels.filter((m) => m.eligibleForAccount).length;
+  const zdrCount = mappedModels.filter((m) => m.zdrCompatible === true).length;
+  const freeCount = mappedModels.filter((m) => m.isFree).length;
+  const paidCount = mappedModels.filter((m) => !m.isFree).length;
+
+  return {
+    models: mappedModels,
+    lastFetchedAt: now,
+    isStale: false,
+    openrouterStatus: {
+      provider: 'openrouter',
+      state: 'success',
+      ok: true,
+      rawCount: orResult.generalCount,
+      acceptedCount: mappedModels.length,
+      eligibleCount,
+      zdrCount,
+      freeCount,
+      paidCount,
+      freeModelsBreakdown: orResult.freeModelsBreakdown,
+      source: 'live_api',
+      lastSuccessAt: nowIso,
+      lastCheckedAt: nowIso,
+      message: `Catálogo sincronizado (${mappedModels.length} modelos · ${zdrCount} com privacidade ZDR).`,
+    },
+  };
 }
 
-/**
- * Consulta a API oficial do Google Gemini com credenciais reais.
- */
-export async function fetchGeminiApiModels(): Promise<{
-  models: ModelCapability[];
-  status: ProviderCatalogStatus;
-}> {
-  const apiKey = getRuntimeEnv('GEMINI_API_KEY') || getRuntimeEnv('API_KEY');
-  const nowIso = new Date().toISOString();
-
-  if (!apiKey) {
-    return {
-      models: [],
-      status: {
-        provider: 'google',
-        state: 'missing_key',
-        ok: false,
-        rawCount: 0,
-        acceptedCount: 0,
-        recommendedCount: 0,
-        compatibleCount: 0,
-        discardedCount: 0,
-        discardReasons: {},
-        sampleDiscarded: [],
-        source: 'not_configured',
-        lastCheckedAt: nowIso,
-        message: 'Google Gemini não configurado (GEMINI_API_KEY ausente no servidor).',
-        errorDetail: 'Chave de API do Google GenAI não configurada nas variáveis de ambiente.',
-      },
-    };
-  }
-
-  try {
-    const ai = new GoogleGenAI({ apiKey });
-    const response = await ai.models.list();
-    const rawList: any[] = [];
-
-    if (response && typeof response[Symbol.asyncIterator] === 'function') {
-      for await (const m of response as any) {
-        rawList.push(m);
-      }
-    } else if (Array.isArray(response)) {
-      rawList.push(...response);
-    } else if ((response as any)?.models && Array.isArray((response as any).models)) {
-      rawList.push(...(response as any).models);
-    }
-
-    const parsed: ModelCapability[] = [];
-    const discardReasons: Record<string, number> = {};
-    const sampleDiscarded: Array<{ id: string; reason: string }> = [];
-
-    for (const item of rawList) {
-      const { model, discardReason } = classifyGeminiModel(item);
-      if (model) {
-        if (!parsed.some((m) => m.id === model.id)) {
-          parsed.push(model);
-        }
-      } else if (discardReason) {
-        discardReasons[discardReason] = (discardReasons[discardReason] || 0) + 1;
-        if (sampleDiscarded.length < 10) {
-          sampleDiscarded.push({ id: item?.name || item?.id || 'desconhecido', reason: discardReason });
-        }
-      }
-    }
-
-    // Ordenação padrão: Mais recentes primeiro (por versionScore)
-    const sorted = sortCatalogModels(parsed, 'newest');
-
-    const recommendedCount = sorted.filter((m) => m.category === 'recommended').length;
-    const compatibleCount = sorted.filter((m) => m.category === 'compatible').length;
-
-    return {
-      models: sorted,
-      status: {
-        provider: 'google',
-        state: 'success',
-        ok: true,
-        rawCount: rawList.length,
-        acceptedCount: sorted.length,
-        recommendedCount,
-        compatibleCount,
-        discardedCount: rawList.length - sorted.length,
-        discardReasons,
-        sampleDiscarded,
-        httpStatus: 200,
-        source: 'live_api',
-        lastSuccessAt: nowIso,
-        lastCheckedAt: nowIso,
-        message: `API Google Gemini consultada com sucesso (${sorted.length} modelos compatíveis).`,
-      },
-    };
-  } catch (err: any) {
-    const isRateLimit = err?.status === 429 || String(err?.message || '').includes('rate');
-    const state = isRateLimit ? 'rate_limit' : 'network_error';
-    const message = isRateLimit
-      ? 'Limite de cota excedido na API Google GenAI (HTTP 429).'
-      : `Falha ao consultar API Google Gemini: ${err?.message || 'Erro de conexão'}`;
-
-    return {
-      models: [],
-      status: {
-        provider: 'google',
-        state,
-        ok: false,
-        rawCount: 0,
-        acceptedCount: 0,
-        recommendedCount: 0,
-        compatibleCount: 0,
-        discardedCount: 0,
-        discardReasons: {},
-        sampleDiscarded: [],
-        httpStatus: err?.status,
-        source: 'not_configured',
-        lastCheckedAt: nowIso,
-        message,
-        errorDetail: err?.message,
-      },
-    };
-  }
-}
-
-/**
- * Atualiza o catálogo dinâmico consultando exclusivamente as APIs dos provedores.
- * Exibe somente modelos retornados por APIs autenticadas ou cache real anterior.
- */
 export async function refreshModelCatalog(): Promise<CatalogState> {
   if (activeFetchPromise) {
     return activeFetchPromise;
   }
 
   activeFetchPromise = (async () => {
-    const now = Date.now();
-
-    const [openAiResult, geminiResult] = await Promise.all([
-      fetchOpenAIApiModels(),
-      fetchGeminiApiModels(),
-    ]);
-
-    const existingModels = globalCatalogState.models || [];
-    const updatedModels: ModelCapability[] = [];
-
-    // 1. Processar OpenAI
-    let openAiStatus = openAiResult.status;
-    if (openAiResult.status.ok && openAiResult.models.length > 0) {
-      updatedModels.push(...openAiResult.models);
-    } else {
-      const prevRealOpenAi = existingModels.filter((m) => m && m.provider === 'openai');
-      if (prevRealOpenAi.length > 0) {
-        updatedModels.push(...prevRealOpenAi);
-        openAiStatus = {
-          ...openAiStatus,
-          acceptedCount: prevRealOpenAi.length,
-          recommendedCount: prevRealOpenAi.filter((m) => m.category === 'recommended').length,
-          compatibleCount: prevRealOpenAi.filter((m) => m.category === 'compatible').length,
-          source: 'cached_real_api',
-          message: `${openAiStatus.message} (Exibindo ${prevRealOpenAi.length} modelos reais em cache).`,
-        };
-      } else {
-        const baselineOpenAi = BASELINE_MODELS.filter((m) => m.provider === 'openai');
-        updatedModels.push(...baselineOpenAi);
-        openAiStatus = {
-          ...openAiStatus,
-          acceptedCount: baselineOpenAi.length,
-          recommendedCount: baselineOpenAi.filter((m) => m.category === 'recommended').length,
-          compatibleCount: baselineOpenAi.filter((m) => m.category === 'compatible').length,
-          source: 'not_configured',
-          message: openAiResult.status.state === 'missing_key'
-            ? 'OpenAI não configurada (OPENAI_API_KEY ausente no servidor).'
-            : `${openAiResult.status.message} (Exibindo modelos base).`,
-        };
-      }
+    try {
+      const orResult = await fetchOpenRouterCatalog();
+      globalCatalogState = buildStateFromOpenRouterResult(orResult);
+      return globalCatalogState;
+    } finally {
+      activeFetchPromise = null;
     }
-
-    // 2. Processar Google Gemini
-    let googleStatus = geminiResult.status;
-    if (geminiResult.status.ok && geminiResult.models.length > 0) {
-      updatedModels.push(...geminiResult.models);
-    } else {
-      const prevRealGoogle = existingModels.filter((m) => m && m.provider === 'google');
-      if (prevRealGoogle.length > 0) {
-        updatedModels.push(...prevRealGoogle);
-        googleStatus = {
-          ...googleStatus,
-          acceptedCount: prevRealGoogle.length,
-          recommendedCount: prevRealGoogle.filter((m) => m.category === 'recommended').length,
-          compatibleCount: prevRealGoogle.filter((m) => m.category === 'compatible').length,
-          source: 'cached_real_api',
-          message: `${googleStatus.message} (Exibindo ${prevRealGoogle.length} modelos reais em cache).`,
-        };
-      } else {
-        const baselineGoogle = BASELINE_MODELS.filter((m) => m.provider === 'google');
-        updatedModels.push(...baselineGoogle);
-        googleStatus = {
-          ...googleStatus,
-          acceptedCount: baselineGoogle.length,
-          recommendedCount: baselineGoogle.filter((m) => m.category === 'recommended').length,
-          compatibleCount: baselineGoogle.filter((m) => m.category === 'compatible').length,
-          source: 'not_configured',
-          message: geminiResult.status.state === 'missing_key'
-            ? 'Google Gemini não configurado (GEMINI_API_KEY ausente no servidor).'
-            : `${geminiResult.status.message} (Exibindo modelos base).`,
-        };
-      }
-    }
-
-    // Ordenação padrão consolidada: Recomendados primeiro, e dentro de cada grupo por recência
-    const recs = sortCatalogModels(updatedModels.filter((m) => m.category === 'recommended'), 'newest');
-    const comps = sortCatalogModels(updatedModels.filter((m) => m.category !== 'recommended'), 'newest');
-    const finalSorted = [...recs, ...comps];
-
-    const isStale = !openAiResult.status.ok || !geminiResult.status.ok;
-    const lastError = !openAiResult.status.ok && openAiResult.status.state !== 'missing_key'
-      ? openAiResult.status.message
-      : !geminiResult.status.ok && geminiResult.status.state !== 'missing_key'
-      ? geminiResult.status.message
-      : undefined;
-
-    globalCatalogState = {
-      models: finalSorted,
-      lastFetchedAt: now,
-      isStale,
-      lastError,
-      providerStatus: {
-        openai: openAiStatus,
-        google: googleStatus,
-      },
-    };
-
-    activeFetchPromise = null;
-    return globalCatalogState;
   })();
 
   return activeFetchPromise;
 }
 
-/**
- * Obtém o catálogo dinâmico de modelos com cache de 24 horas.
- */
 export async function getModelCatalog(forceRefresh = false): Promise<CatalogState> {
   const isExpired = Date.now() - globalCatalogState.lastFetchedAt > CACHE_TTL_MS;
   if (forceRefresh || isExpired || globalCatalogState.lastFetchedAt === 0) {
+    if (!forceRefresh && isOpenRouterConfigured()) {
+      const cachedOrResult = await getOrFetchOpenRouterCatalog(5 * 60 * 1000);
+      if (cachedOrResult.ok) {
+        globalCatalogState = buildStateFromOpenRouterResult(cachedOrResult);
+        return globalCatalogState;
+      }
+    }
     return refreshModelCatalog();
   }
   return globalCatalogState;
 }
 
-/**
- * Resolve as capacidades dinâmicas de um modelo a partir de seu ID canônico.
- * Preserva o identificador original sem substituição automática.
- */
+export async function ensureOpenRouterCatalogLoaded(): Promise<void> {
+  if (openrouterModelsCache.size > 0) return;
+  if (!isOpenRouterConfigured()) return;
+  await getModelCatalog(false);
+}
+
 export function resolveModelCapability(modelId?: string): {
   isValid: boolean;
   model: ModelCapability | null;
-  provider: 'openai' | 'google' | null;
+  provider: 'openrouter' | null;
   canonicalModel: string;
   displayName: string;
 } {
@@ -1095,161 +778,54 @@ export function resolveModelCapability(modelId?: string): {
   }
 
   const norm = rawId.toLowerCase();
-  const currentList = globalCatalogState.models || [];
 
-  const match = currentList.find((m) => m && m.id && m.id.toLowerCase() === norm);
-  if (match) {
-    return {
-      isValid: true,
-      model: match,
-      provider: match.provider,
-      canonicalModel: match.id,
-      displayName: match.displayName,
-    };
-  }
-
-  // Se não estiver na lista ativa do catálogo, PRESERVA o modelo configurado sem substituição automática
-  const isGoogle = norm.includes('gemini');
-  const isOpenAI = norm.includes('gpt') || norm.startsWith('o1') || norm.startsWith('o3');
-
-  // Rejeitar modalidades manifestamente incompatíveis ou descontinuadas
-  const isDiscontinuedGemini =
-    norm.includes('gemini-1.0') ||
-    norm.includes('gemini-1.5') ||
-    norm.includes('gemini-2.0') ||
-    norm.includes('ultra') ||
-    norm.includes('argon') ||
-    norm.includes('gemini-4');
-
-  const isDiscontinuedOpenAI =
-    norm.includes('-0301') ||
-    norm.includes('-0613') ||
-    norm.includes('-16k') ||
-    norm.includes('-0314') ||
-    norm.includes('-32k') ||
-    norm.includes('vision-preview') ||
-    norm.includes('preview-0') ||
-    norm.startsWith('gpt-5') ||
-    norm.startsWith('gpt-6');
-
-  if (
-    norm.includes('robotics') ||
-    norm.includes('robot') ||
-    norm.includes('embedding') ||
-    norm.includes('dall-e') ||
-    norm.includes('whisper') ||
-    isDiscontinuedGemini ||
-    isDiscontinuedOpenAI
-  ) {
-    const prov = isGoogle ? 'google' : isOpenAI ? 'openai' : null;
+  if (isOpenRouterRouterId(norm)) {
     return {
       isValid: false,
       model: null,
-      provider: prov,
+      provider: 'openrouter',
       canonicalModel: rawId,
-      displayName: rawId ? `${rawId} (Descontinuado/Inativo)` : 'Modelo não suportado',
+      displayName: `${rawId} (Roteador não permitido)`,
     };
   }
 
-  if (isGoogle) {
-    const isG38 = norm === 'gemini-3.8-flash' || norm.includes('3.8');
-    const isG25Pro = norm === 'gemini-2.5-pro' || (norm.includes('2.5') && norm.includes('pro'));
-    const isG25Flash = norm === 'gemini-2.5-flash' || (norm.includes('2.5') && norm.includes('flash'));
-    const isRecommended = isG38 || isG25Pro || isG25Flash;
-
+  const cachedMatch = openrouterModelsCache.get(norm);
+  if (cachedMatch) {
     return {
       isValid: true,
-      model: {
-        id: rawId,
-        provider: 'google',
-        displayName: isG38
-          ? 'Google Gemini 3.8 Flash'
-          : isG25Pro
-          ? 'Google Gemini 2.5 Pro'
-          : isG25Flash
-          ? 'Google Gemini 2.5 Flash'
-          : `Google ${rawId}`,
-        category: isRecommended ? 'recommended' : 'compatible',
-        supportsTools: true,
-        supportsThinking: true,
-        supportsTemperature: true,
-        supportsVision: true,
-        supportsPdfReading: true,
-        supportsStructuredOutput: true,
-        contextWindow: 1000000,
-        maxFileSizeMb: 30,
-        maxOutputTokens: isG38 ? 64000 : 8192,
-        status: isModelOperational(rawId) ? 'operational' : 'compatible',
-        lastVerifiedAt: new Date().toISOString(),
-        hasKnownDate: false,
-        dateFormatted: 'Data não informada',
-        versionScore: parseGeminiVersionScore(rawId),
-      },
-      provider: 'google',
-      canonicalModel: rawId,
-      displayName: isG38 ? 'Google Gemini 3.8 Flash' : `Google ${rawId}`,
+      model: cachedMatch,
+      provider: 'openrouter',
+      canonicalModel: cachedMatch.id,
+      displayName: cachedMatch.displayName,
     };
   }
 
-  if (isOpenAI) {
-    const isReasoning = norm.startsWith('o1') || norm.startsWith('o3');
-    const isToolsConfirmed =
-      norm === 'gpt-4o' ||
-      norm === 'gpt-4o-mini' ||
-      norm === 'o1' ||
-      norm === 'o3-mini' ||
-      norm === 'gpt-4-turbo' ||
-      norm === 'gpt-4' ||
-      norm === 'gpt-3.5-turbo' ||
-      norm === 'chatgpt-4o-latest';
-
-    const supportsVision = norm.includes('gpt-4o') || norm.includes('gpt-4-turbo') || norm === 'o1';
-    // o3-mini é modelo apenas texto para raciocínio, sem visão ou leitura de PDF
-    const supportsPdfReading = supportsVision;
-    const supportsStructuredOutput = norm.includes('gpt-4o') || norm === 'o1' || norm === 'o3-mini';
-
-    const isRecommendedOpenAI =
-      norm === 'gpt-4o' ||
-      norm === 'gpt-4o-mini' ||
-      norm === 'o1' ||
-      norm === 'o3-mini' ||
-      norm === 'gpt-4-turbo';
-
+  const stateMatch = (globalCatalogState.models || []).find(
+    (m) => m && m.id && m.id.toLowerCase() === norm
+  );
+  if (stateMatch) {
     return {
       isValid: true,
-      model: {
-        id: rawId,
-        provider: 'openai',
-        displayName: `OpenAI ${rawId}`,
-        category: isRecommendedOpenAI ? 'recommended' : 'compatible',
-        supportsTools: isToolsConfirmed ? true : false,
-        supportsThinking: isReasoning,
-        supportsTemperature: !isReasoning,
-        supportsVision,
-        supportsPdfReading,
-        supportsStructuredOutput,
-        contextWindow: (norm.includes('gpt-4o') || norm === 'o1' || norm === 'o3-mini') ? 128000 : 8192,
-        maxFileSizeMb: 30,
-        maxOutputTokens: isReasoning ? 8192 : 4096,
-        status: isModelOperational(rawId) ? 'operational' : 'compatible',
-        lastVerifiedAt: new Date().toISOString(),
-        hasKnownDate: false,
-        dateFormatted: 'Data não informada',
-        versionScore: 0,
-      },
-      provider: 'openai',
-      canonicalModel: rawId,
-      displayName: `OpenAI ${rawId}`,
+      model: stateMatch,
+      provider: 'openrouter',
+      canonicalModel: stateMatch.id,
+      displayName: stateMatch.displayName,
     };
   }
 
   return {
     isValid: false,
     model: null,
-    provider: null,
+    provider: isOpenRouterCanonicalId(rawId) ? 'openrouter' : null,
     canonicalModel: rawId,
-    displayName: rawId || 'Modelo não suportado',
+    displayName: rawId,
   };
+}
+
+export interface AgentPrivacyCheckOptions {
+  dataPrivacyPolicy?: AgentDataPrivacyPolicy;
+  dataPrivacyAcknowledged?: boolean;
+  safetyRetentionValidated?: boolean;
 }
 
 export interface ModelValidationResult {
@@ -1258,75 +834,336 @@ export interface ModelValidationResult {
   model: ModelCapability | null;
   canonicalModel: string;
   displayName: string;
-  provider: 'openai' | 'google' | null;
+  provider: 'openrouter' | null;
+  privacyPolicy?: AgentDataPrivacyPolicy;
+  privacyTier?: ModelPrivacyTier;
+  verifiedNonTrainingProviders?: string[];
+  excludedSafetyRetentionProviders?: string[];
+  requiresZdr?: boolean;
 }
 
-/**
-  Valida se o modelo selecionado satisfaz tecnicamente todas as capacidades ativas do agente com rigor absoluto.
- */
 export function checkModelCapabilityForAgent(
   modelId?: string,
-  agentCapabilities?: Record<string, boolean>
+  agentCapabilities?: Record<string, boolean>,
+  privacyOptions?: AgentPrivacyCheckOptions
 ): ModelValidationResult {
-  const resolved = resolveModelCapability(modelId);
+  const cleanId = String(modelId || '').trim();
+  const policy = normalizeDataPrivacyPolicy(privacyOptions?.dataPrivacyPolicy);
+  const safetyRetentionValidated =
+    typeof privacyOptions?.safetyRetentionValidated === 'boolean'
+      ? privacyOptions.safetyRetentionValidated
+      : isOpenRouterSafetyRetentionValidated();
+
+  if (isOpenRouterRouterId(cleanId)) {
+    return {
+      isCompatible: false,
+      reason: `O roteador "${cleanId}" não é permitido na Triverus. Selecione um modelo explícito com provedor/slug canônico.`,
+      model: null,
+      canonicalModel: cleanId,
+      displayName: cleanId,
+      provider: 'openrouter',
+      privacyPolicy: policy,
+    };
+  }
+
+  if (policy === 'safety_retention' && !safetyRetentionValidated) {
+    return {
+      isCompatible: false,
+      reason: SAFETY_RETENTION_UNAVAILABLE_MESSAGE,
+      model: null,
+      canonicalModel: cleanId,
+      displayName: cleanId || 'Não configurado',
+      provider: 'openrouter',
+      privacyPolicy: policy,
+    };
+  }
+
+  if (policy === 'safety_retention' && privacyOptions?.dataPrivacyAcknowledged !== true) {
+    return {
+      isCompatible: false,
+      reason: SAFETY_RETENTION_ACK_REQUIRED_MESSAGE,
+      model: null,
+      canonicalModel: cleanId,
+      displayName: cleanId || 'Não configurado',
+      provider: 'openrouter',
+      privacyPolicy: policy,
+    };
+  }
+
+  const resolved = resolveModelCapability(cleanId);
   if (!resolved.isValid || !resolved.model) {
     return {
       isCompatible: false,
-      reason: !modelId || !modelId.trim()
+      reason: !cleanId
         ? 'Nenhum modelo de inteligência está selecionado para o agente.'
-        : `O modelo "${modelId}" não é reconhecido ou foi descontinuado pelo provedor.`,
+        : isOpenRouterCanonicalId(cleanId)
+        ? `O modelo OpenRouter "${cleanId}" não foi encontrado no catálogo ativo da conta ou está indisponível.`
+        : `O modelo legado "${cleanId}" não é compatível com a arquitetura exclusiva OpenRouter. Selecione um modelo no catálogo OpenRouter.`,
       model: null,
       canonicalModel: resolved.canonicalModel,
       displayName: resolved.displayName,
       provider: resolved.provider,
+      privacyPolicy: policy,
     };
   }
 
   const model = resolved.model;
   const caps = agentCapabilities || {};
+  const maxPrivacyOk = model.maxPrivacyCompatible === true || (model.maxPrivacyCompatible == null && model.zdrCompatible === true);
+  const safetyRetentionOk =
+    (model.safetyRetentionCompatible === true || maxPrivacyOk) &&
+    model.nonTrainingProven !== false;
 
-  const reqCrm = Boolean(caps.crm || caps.google_drive || caps.memorias || caps.agenda);
-  const reqAuditoria = Boolean(caps.auditoria);
-
-  // 1. Requisito de Chamada de Ferramentas (Function Calling) - Verificação ESTRITA
-  if ((reqCrm || reqAuditoria) && model.supportsTools !== true) {
+  if (model.eligibleForAccount === false) {
     return {
       isCompatible: false,
-      reason: `O modelo ${model.displayName} não possui suporte explicitamente confirmado a chamadas de ferramentas (Function Calling) exigidas pelas capacidades ativas.`,
+      reason: `O modelo ${model.displayName} (${model.id}) não está elegível pelas políticas da conta OpenRouter.`,
       model,
       canonicalModel: resolved.canonicalModel,
       displayName: resolved.displayName,
-      provider: resolved.provider,
+      provider: 'openrouter',
+      privacyPolicy: policy,
+      privacyTier: model.privacyTier,
     };
   }
 
-  // 2. Requisito de Leitura e Interpretação de PDFs (Auditoria) - Verificação ESTRITA
-  if (reqAuditoria && model.supportsPdfReading !== true) {
+  if (policy === 'max_privacy' && !maxPrivacyOk) {
+    const reason = model.safetyRetentionOnly
+      ? `O modelo ${model.displayName} (${model.id}) utiliza endpoints com retenção temporária de segurança pelo provedor e não atende à política "Privacidade máxima" (ZDR estrito).`
+      : `O modelo ${model.displayName} (${model.id}) não possui endpoints com Zero Data Retention (ZDR) exigido pela política de privacidade da Triverus.`;
     return {
       isCompatible: false,
-      reason: `O modelo ${model.displayName} não possui suporte explicitamente confirmado à leitura e interpretação de documentos PDF exigida para a capacidade Auditoria.`,
+      reason,
       model,
       canonicalModel: resolved.canonicalModel,
       displayName: resolved.displayName,
-      provider: resolved.provider,
+      provider: 'openrouter',
+      privacyPolicy: policy,
+      privacyTier: model.privacyTier,
     };
   }
+
+  if (policy === 'safety_retention' && !safetyRetentionOk) {
+    return {
+      isCompatible: false,
+      reason: `O modelo ${model.displayName} (${model.id}) não possui endpoint com exclusão de treinamento verificada para retenção de segurança.`,
+      model,
+      canonicalModel: resolved.canonicalModel,
+      displayName: resolved.displayName,
+      provider: 'openrouter',
+      privacyPolicy: policy,
+      privacyTier: model.privacyTier,
+    };
+  }
+
+  const reqTools = Boolean(
+    caps.crm || caps.auditoria || caps.google_drive || caps.memorias || caps.agenda
+  );
+  const tierSupportsTools =
+    policy === 'safety_retention'
+      ? (model.safetyRetentionToolsSupported ?? model.supportsTools)
+      : (model.maxPrivacyToolsSupported ?? model.supportsTools);
+
+  if (reqTools && tierSupportsTools !== true) {
+    const reason = model.toolsRestrictedToNonZdr
+      ? `Os provedores com privacidade ativa (ZDR) do modelo ${model.displayName} não oferecem suporte confirmado a consulta de dados e chamadas de ferramentas exigidas por este agente.`
+      : `O modelo ${model.displayName} não possui suporte confirmado a consulta de dados e chamadas de ferramentas exigidas pelas capacidades ativas do agente.`;
+    return {
+      isCompatible: false,
+      reason,
+      model,
+      canonicalModel: resolved.canonicalModel,
+      displayName: resolved.displayName,
+      provider: 'openrouter',
+      privacyPolicy: policy,
+      privacyTier: model.privacyTier,
+    };
+  }
+
+  const strictProviders = Array.isArray(model.strictZdrProviders) && model.strictZdrProviders.length > 0
+    ? model.strictZdrProviders
+    : maxPrivacyOk && Array.isArray(model.zdrProviders)
+    ? model.zdrProviders
+    : [];
+  const safetyProviders = Array.isArray(model.safetyRetentionProviders)
+    ? model.safetyRetentionProviders
+    : [];
+
+  const verifiedNonTrainingProviders =
+    policy === 'safety_retention'
+      ? Array.from(new Set([...strictProviders, ...safetyProviders, ...(model.zdrProviders || [])])).filter(Boolean)
+      : strictProviders;
 
   return {
     isCompatible: true,
     model,
     canonicalModel: resolved.canonicalModel,
     displayName: resolved.displayName,
-    provider: resolved.provider,
+    provider: 'openrouter',
+    privacyPolicy: policy,
+    privacyTier: model.privacyTier || (maxPrivacyOk ? 'max_privacy' : 'safety_retention'),
+    verifiedNonTrainingProviders,
+    excludedSafetyRetentionProviders: policy === 'max_privacy' ? safetyProviders : [],
+    requiresZdr: policy === 'max_privacy' ? true : (model.requiresZdrForSafetyRetention !== false),
   };
 }
 
-/**
- * Permite redefinir ou injetar estado para testes automatizados
- */
+const KNOWN_LEGACY_ALIASES: Record<string, string> = {
+  'gpt-4o-mini': 'openai/gpt-4o-mini',
+  'gpt-4o': 'openai/gpt-4o',
+  'gpt-4.1-mini': 'openai/gpt-4.1-mini',
+  'gpt-4.1': 'openai/gpt-4.1',
+  'gpt-4.1-nano': 'openai/gpt-4.1-nano',
+  'o4-mini': 'openai/o4-mini',
+  'o3-mini': 'openai/o3-mini',
+  'gemini-2.5-flash': 'google/gemini-2.5-flash',
+  'gemini-2.5-pro': 'google/gemini-2.5-pro',
+  'gemini-2.0-flash': 'google/gemini-2.0-flash-001',
+  'gemini-2.0-flash-001': 'google/gemini-2.0-flash-001',
+  'claude-3-5-sonnet': 'anthropic/claude-3.5-sonnet',
+  'claude-3.5-sonnet': 'anthropic/claude-3.5-sonnet',
+  'claude-3-5-haiku': 'anthropic/claude-3.5-haiku',
+  'claude-3.5-haiku': 'anthropic/claude-3.5-haiku',
+  'claude-3-7-sonnet': 'anthropic/claude-3.7-sonnet',
+  'claude-3.7-sonnet': 'anthropic/claude-3.7-sonnet',
+};
+
+export interface LegacyModelMatchResult {
+  isLegacy: boolean;
+  legacyId: string;
+  matchedModel: ModelCapability | null;
+  matchedModelId: string | null;
+  isCompatibleWithAgent: boolean;
+  incompatibilityReason: string | null;
+  guidance: string;
+}
+
+export function findLegacyModelMatch(
+  rawModelId?: string,
+  catalogModels?: ModelCapability[],
+  agentCapabilities?: Record<string, boolean>,
+  privacyOptions?: AgentPrivacyCheckOptions
+): LegacyModelMatchResult {
+  const cleanId = String(rawModelId || '').trim();
+  if (!cleanId || cleanId.includes('/')) {
+    return {
+      isLegacy: false,
+      legacyId: cleanId,
+      matchedModel: null,
+      matchedModelId: null,
+      isCompatibleWithAgent: false,
+      incompatibilityReason: null,
+      guidance: '',
+    };
+  }
+
+  const lower = cleanId.toLowerCase();
+  const list = Array.isArray(catalogModels) && catalogModels.length > 0
+    ? catalogModels
+    : (globalCatalogState.models && globalCatalogState.models.length > 0
+        ? globalCatalogState.models
+        : Array.from(openrouterModelsCache.values()));
+
+  let matched: ModelCapability | null = null;
+
+  const aliasTarget = KNOWN_LEGACY_ALIASES[lower];
+  if (aliasTarget) {
+    matched = list.find((m) => m && m.id && m.id.toLowerCase() === aliasTarget.toLowerCase()) || null;
+  }
+
+  if (!matched) {
+    const suffixMatches = list.filter((m) => {
+      const id = String(m?.id || '').toLowerCase();
+      const slash = id.indexOf('/');
+      return slash > 0 && id.slice(slash + 1) === lower;
+    });
+    if (suffixMatches.length === 1) {
+      matched = suffixMatches[0];
+    }
+  }
+
+  if (!matched) {
+    return {
+      isLegacy: true,
+      legacyId: cleanId,
+      matchedModel: null,
+      matchedModelId: null,
+      isCompatibleWithAgent: false,
+      incompatibilityReason: 'Equivalente não encontrado no catálogo ativo.',
+      guidance: `O identificador legado "${cleanId}" não possui equivalente disponível no catálogo atual. Selecione manualmente um modelo compatível abaixo.`,
+    };
+  }
+
+  const caps = agentCapabilities || {};
+  const policy = normalizeDataPrivacyPolicy(privacyOptions?.dataPrivacyPolicy);
+  const safetyRetentionValidated =
+    typeof privacyOptions?.safetyRetentionValidated === 'boolean'
+      ? privacyOptions.safetyRetentionValidated
+      : isOpenRouterSafetyRetentionValidated();
+  const reqTools = Boolean(
+    caps.crm || caps.auditoria || caps.google_drive || caps.memorias || caps.agenda
+  );
+  const maxPrivacyOk =
+    matched.maxPrivacyCompatible === true ||
+    (matched.maxPrivacyCompatible == null && matched.zdrCompatible === true);
+  const safetyRetentionOk =
+    (matched.safetyRetentionCompatible === true || maxPrivacyOk) &&
+    matched.nonTrainingProven !== false;
+  const tierToolsSupported =
+    policy === 'safety_retention'
+      ? (matched.safetyRetentionToolsSupported ?? matched.supportsTools)
+      : (matched.maxPrivacyToolsSupported ?? matched.supportsTools);
+
+  let incompatibilityReason: string | null = null;
+  if (matched.eligibleForAccount === false) {
+    incompatibilityReason = `O equivalente "${matched.id}" está restrito pelas políticas da conta atual.`;
+  } else if (policy === 'max_privacy' && !maxPrivacyOk) {
+    incompatibilityReason = matched.safetyRetentionOnly
+      ? `O equivalente "${matched.id}" requer permissão de retenção temporária de segurança (não atende Privacidade Máxima).`
+      : `O equivalente "${matched.id}" não atende à política de privacidade (ZDR) exigida pela Triverus.`;
+  } else if (policy === 'safety_retention' && !safetyRetentionValidated) {
+    incompatibilityReason = SAFETY_RETENTION_UNAVAILABLE_MESSAGE;
+  } else if (policy === 'safety_retention' && !safetyRetentionOk) {
+    incompatibilityReason = `O equivalente "${matched.id}" não possui garantia de exclusão de treinamento.`;
+  } else if (reqTools && tierToolsSupported !== true) {
+    incompatibilityReason = matched.toolsRestrictedToNonZdr
+      ? `O equivalente "${matched.id}" não oferece consulta de dados/ferramentas nos provedores compatíveis.`
+      : `O equivalente "${matched.id}" não oferece suporte a consulta de dados/ferramentas exigidas por este agente.`;
+  }
+
+  const isCompatibleWithAgent = incompatibilityReason === null;
+  const guidance = isCompatibleWithAgent
+    ? `Modelo legado "${cleanId}" identificado. Equivalente compatível encontrado: ${matched.displayName} (${matched.id}).`
+    : `Modelo legado "${cleanId}" corresponde a "${matched.id}", mas ele é incompatível com este agente: ${incompatibilityReason} Selecione um modelo compatível abaixo.`;
+
+  return {
+    isLegacy: true,
+    legacyId: cleanId,
+    matchedModel: matched,
+    matchedModelId: matched.id,
+    isCompatibleWithAgent,
+    incompatibilityReason,
+    guidance,
+  };
+}
+
 export function setCatalogStateForTesting(state: Partial<CatalogState>): void {
   globalCatalogState = {
     ...globalCatalogState,
     ...state,
   };
+  if (Array.isArray(state.models)) {
+    openrouterModelsCache.clear();
+    const mapped: ModelCapability[] = [];
+    for (const m of state.models) {
+      if (m && m.id) {
+        const cap = mapOpenRouterMetadataToCapability(m);
+        if (cap) {
+          openrouterModelsCache.set(cap.id.toLowerCase(), cap);
+          mapped.push(cap);
+        }
+      }
+    }
+    globalCatalogState.models = mapped;
+  }
 }

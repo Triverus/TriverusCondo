@@ -1,138 +1,257 @@
-import { indexDocument } from './auditoriaIndexService.js';
+import { indexDocument, reconcileUnindexedDocuments } from './auditoriaIndexService.js';
 import { getDriveFileStream } from './googleDriveService.js';
+
+const NON_RETRYABLE_STATUSES = new Set(['sem_camada_texto', 'tamanho_excedido', 'nao_indexavel']);
 
 export class AuditoriaIndexingWorker {
   constructor(workerId) {
     this.isRunning = false;
+    this.isProcessingBatch = false;
     this.intervalHandle = null;
     this.workerId = workerId || `worker_${process.pid}_${Math.random().toString(36).substring(2, 7)}`;
+    this.lastRunAt = null;
+    this.lastError = null;
+    this.lastBatchSummary = null;
+  }
+
+  getStatus() {
+    return {
+      workerId: this.workerId,
+      isRunning: this.isRunning,
+      isProcessingBatch: this.isProcessingBatch,
+      lastRunAt: this.lastRunAt,
+      lastError: this.lastError,
+      lastBatchSummary: this.lastBatchSummary,
+    };
+  }
+
+  async defaultDownloadBuffer(driveFileId) {
+    const driveRes = await getDriveFileStream(driveFileId);
+    const arrayBuf = await driveRes.arrayBuffer();
+    return Buffer.from(arrayBuf);
   }
 
   /**
-   * Processa itens pendentes na fila do Supabase com trava atômica.
+   * Processa itens pendentes na fila do Supabase com trava atômica e recuperação segura de travas expiradas.
    */
-  async processPendingBatch(supabaseAdmin, batchSize = 5) {
-    if (!supabaseAdmin) return 0;
+  async processPendingBatch(supabaseAdmin, batchSize = 5, options = {}) {
+    if (!supabaseAdmin || this.isProcessingBatch) return 0;
 
-    const nowStr = new Date().toISOString();
-    const lockExpiryWindow = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+    this.isProcessingBatch = true;
+    this.lastRunAt = new Date().toISOString();
+    let reconciledCount = 0;
 
-    // 1. Recuperação de travas presas (Stuck Locks > 10 min)
     try {
-      await supabaseAdmin
-        .from('auditoria_documentos_status')
-        .update({
-          locked_at: null,
-          locked_by: null,
-          indexing_status: 'pending',
-          updated_at: nowStr,
-        })
-        .eq('indexing_status', 'indexing')
-        .lt('locked_at', lockExpiryWindow);
-    } catch (err) {
-      console.warn('[Worker] Erro ao destravar tarefas presas:', err && err.message ? err.message : err);
-    }
+      // 0. Reconciliação controlada opcional (apenas quando explicitamente habilitada)
+      if (options.reconcile) {
+        try {
+          const rec = await reconcileUnindexedDocuments(supabaseAdmin, {
+            limit: options.reconcileLimit || Math.max(batchSize * 2, 20),
+          });
+          if (rec.ok) {
+            reconciledCount = rec.enqueuedCount || 0;
+          }
+        } catch (recErr) {
+          console.warn('[Worker] Erro na reconciliação opcional pré-lote:', recErr && recErr.message ? recErr.message : recErr);
+        }
+      }
 
-    // 2. Busca itens pendentes com limite de tentativas (< 3)
-    let pendingDocs = [];
-    try {
-      const { data, error } = await supabaseAdmin
-        .from('auditoria_documentos_status')
-        .select('*')
-        .or('indexing_status.eq.pending,indexing_status.eq.erro_extracao')
-        .lt('retry_count', 3)
-        .is('locked_at', null)
-        .order('created_at', { ascending: true })
-        .limit(batchSize);
+      const nowStr = new Date().toISOString();
+      const lockExpiryWindow = new Date(Date.now() - 10 * 60 * 1000).toISOString();
 
-      if (error || !data) {
+      // 1. Recuperação segura de travas presas (Stuck Locks > 10 min) respeitando max_retries
+      try {
+        const { data: stuckRows } = await supabaseAdmin
+          .from('auditoria_documentos_status')
+          .select('document_id, retry_count, max_retries')
+          .eq('indexing_status', 'indexing')
+          .lt('locked_at', lockExpiryWindow);
+
+        if (Array.isArray(stuckRows) && stuckRows.length > 0) {
+          for (const stuck of stuckRows) {
+            const nextRetry = Number(stuck.retry_count || 0) + 1;
+            const maxRetries = Number(stuck.max_retries || 3);
+            const exhausted = nextRetry >= maxRetries;
+            await supabaseAdmin
+              .from('auditoria_documentos_status')
+              .update({
+                locked_at: null,
+                locked_by: null,
+                retry_count: nextRetry,
+                indexing_status: exhausted ? 'erro_extracao' : 'pending',
+                last_error: exhausted
+                  ? 'Trava expirada após atingir o limite máximo de tentativas de indexação.'
+                  : 'Trava expirada após 10 minutos; documento reenfileirado automaticamente.',
+                updated_at: nowStr,
+              })
+              .eq('document_id', stuck.document_id);
+          }
+        }
+      } catch (err) {
+        console.warn('[Worker] Erro ao destravar tarefas presas:', err && err.message ? err.message : err);
+      }
+
+      // 2. Busca itens pendentes ou com erro elegíveis para retentativa
+      let pendingDocs = [];
+      try {
+        const { data, error } = await supabaseAdmin
+          .from('auditoria_documentos_status')
+          .select('*')
+          .or('indexing_status.eq.pending,indexing_status.eq.erro_extracao')
+          .is('locked_at', null)
+          .order('created_at', { ascending: true })
+          .limit(Math.max(batchSize * 2, batchSize));
+
+        if (error || !data) {
+          this.lastBatchSummary = {
+            processedCount: 0,
+            failedCount: 0,
+            nonRetryableCount: 0,
+            scannedCount: 0,
+            reconciledCount,
+          };
+          return 0;
+        }
+
+        pendingDocs = (Array.isArray(data) ? data : [])
+          .filter((doc) => Number(doc?.retry_count || 0) < Number(doc?.max_retries || 3))
+          .slice(0, batchSize);
+      } catch {
         return 0;
       }
-      pendingDocs = data;
-    } catch (err) {
-      return 0;
-    }
 
-    if (pendingDocs.length === 0) return 0;
-
-    let processedCount = 0;
-
-    for (const doc of pendingDocs) {
-      // Tenta adquirir trava atômica para o item
-      const { data: lockedItem, error: lockErr } = await supabaseAdmin
-        .from('auditoria_documentos_status')
-        .update({
-          locked_at: nowStr,
-          locked_by: this.workerId,
-          indexing_status: 'indexing',
-          updated_at: nowStr,
-        })
-        .eq('document_id', doc.document_id)
-        .is('locked_at', null)
-        .select()
-        .maybeSingle();
-
-      if (lockErr || !lockedItem) {
-        continue;
+      if (pendingDocs.length === 0) {
+        this.lastBatchSummary = {
+          processedCount: 0,
+          failedCount: 0,
+          nonRetryableCount: 0,
+          scannedCount: 0,
+          reconciledCount,
+        };
+        return 0;
       }
 
-      // 3. Download do PDF diretamente da integração oficial do Google Drive
-      try {
+      let processedCount = 0;
+      let failedCount = 0;
+      let nonRetryableCount = 0;
+      const downloadFn = options.downloadFileBuffer || ((id) => this.defaultDownloadBuffer(id));
+
+      for (const doc of pendingDocs) {
+        const lockTime = new Date().toISOString();
+        const { data: lockedItem, error: lockErr } = await supabaseAdmin
+          .from('auditoria_documentos_status')
+          .update({
+            locked_at: lockTime,
+            locked_by: this.workerId,
+            indexing_status: 'indexing',
+            updated_at: lockTime,
+          })
+          .eq('document_id', doc.document_id)
+          .is('locked_at', null)
+          .select()
+          .maybeSingle();
+
+        if (lockErr || !lockedItem) {
+          continue;
+        }
+
         let pdfBuffer = null;
+        try {
+          if (!doc.drive_file_id) {
+            throw new Error(`ID do arquivo Google Drive não encontrado para o documento ${doc.document_id}.`);
+          }
 
-        if (!doc.drive_file_id) {
-          throw new Error(`ID do arquivo Google Drive não encontrado para o documento ${doc.document_id}.`);
-        }
+          pdfBuffer = await downloadFn(doc.drive_file_id);
 
-        const driveRes = await getDriveFileStream(doc.drive_file_id);
-        const arrayBuf = await driveRes.arrayBuffer();
-        pdfBuffer = Buffer.from(arrayBuf);
+          if (!pdfBuffer || pdfBuffer.length === 0) {
+            throw new Error(`Arquivo PDF vazio retornado pelo Google Drive (${doc.drive_file_name}).`);
+          }
 
-        if (!pdfBuffer || pdfBuffer.length === 0) {
-          throw new Error(`Arquivo PDF vazio retornado pelo Google Drive (${doc.drive_file_name}).`);
-        }
+          const res = await indexDocument({
+            condoId: doc.condo_id,
+            documentId: doc.document_id,
+            driveFileId: doc.drive_file_id,
+            driveFileName: doc.drive_file_name,
+            category: doc.category,
+            pdfBuffer,
+            workerId: this.workerId,
+            supabaseAdmin,
+          });
 
-        const res = await indexDocument({
-          condoId: doc.condo_id,
-          documentId: doc.document_id,
-          driveFileId: doc.drive_file_id,
-          driveFileName: doc.drive_file_name,
-          category: doc.category,
-          pdfBuffer,
-          workerId: this.workerId,
-          supabaseAdmin,
-        });
+          pdfBuffer = null;
 
-        if (res.ok) {
-          processedCount++;
-        } else {
+          if (res.ok) {
+            processedCount++;
+          } else if (NON_RETRYABLE_STATUSES.has(res.status)) {
+            nonRetryableCount++;
+            await supabaseAdmin
+              .from('auditoria_documentos_status')
+              .update({
+                indexing_status: res.status,
+                last_error: res.message || null,
+                locked_at: null,
+                locked_by: null,
+                updated_at: new Date().toISOString(),
+              })
+              .eq('document_id', doc.document_id);
+          } else if (res.status === 'feature_not_configured') {
+            await supabaseAdmin
+              .from('auditoria_documentos_status')
+              .update({
+                indexing_status: 'pending',
+                last_error: res.message || null,
+                locked_at: null,
+                locked_by: null,
+                updated_at: new Date().toISOString(),
+              })
+              .eq('document_id', doc.document_id);
+          } else {
+            failedCount++;
+            await supabaseAdmin
+              .from('auditoria_documentos_status')
+              .update({
+                indexing_status: 'erro_extracao',
+                retry_count: Number(doc.retry_count || 0) + 1,
+                last_error: res.message || 'Falha na extração/publicação do documento.',
+                locked_at: null,
+                locked_by: null,
+                updated_at: new Date().toISOString(),
+              })
+              .eq('document_id', doc.document_id);
+          }
+        } catch (err) {
+          pdfBuffer = null;
+          failedCount++;
+          console.error(`[Worker] Exceção ao processar documento ${doc.document_id}:`, err && err.message ? err.message : err);
           await supabaseAdmin
             .from('auditoria_documentos_status')
             .update({
-              retry_count: (doc.retry_count || 0) + 1,
+              indexing_status: 'erro_extracao',
+              retry_count: Number(doc.retry_count || 0) + 1,
+              last_error: (err && err.message) || 'Exceção não tratada no worker.',
               locked_at: null,
               locked_by: null,
               updated_at: new Date().toISOString(),
             })
             .eq('document_id', doc.document_id);
         }
-      } catch (err) {
-        console.error(`[Worker] Exceção ao processar documento ${doc.document_id}:`, err && err.message ? err.message : err);
-        await supabaseAdmin
-          .from('auditoria_documentos_status')
-          .update({
-            indexing_status: 'erro_extracao',
-            retry_count: (doc.retry_count || 0) + 1,
-            last_error: (err && err.message) || 'Exceção não tratada no worker.',
-            locked_at: null,
-            locked_by: null,
-            updated_at: new Date().toISOString(),
-          })
-          .eq('document_id', doc.document_id);
       }
-    }
 
-    return processedCount;
+      this.lastError = null;
+      this.lastBatchSummary = {
+        processedCount,
+        failedCount,
+        nonRetryableCount,
+        scannedCount: pendingDocs.length,
+        reconciledCount,
+      };
+      return processedCount;
+    } catch (batchErr) {
+      this.lastError = batchErr && batchErr.message ? batchErr.message : String(batchErr);
+      return 0;
+    } finally {
+      this.isProcessingBatch = false;
+    }
   }
 
   /**
@@ -142,15 +261,19 @@ export class AuditoriaIndexingWorker {
     if (this.isRunning) return;
     this.isRunning = true;
 
-    const intervalMs = options.intervalMs || 15000;
-    const batchSize = options.batchSize || 5;
+    const intervalMs = Math.max(Number(options.intervalMs || 15000), 1000);
+    const batchSize = Math.max(Number(options.batchSize || 5), 1);
 
     console.log(`[Worker ${this.workerId}] Serviço de indexação em segundo plano iniciado (Intervalo: ${intervalMs}ms).`);
 
     const tick = async () => {
       try {
-        await this.processPendingBatch(supabaseAdmin, batchSize);
+        await this.processPendingBatch(supabaseAdmin, batchSize, {
+          reconcile: Boolean(options.reconcileBeforeBatch),
+          downloadFileBuffer: options.downloadFileBuffer,
+        });
       } catch (err) {
+        this.lastError = err && err.message ? err.message : String(err);
         console.error(`[Worker ${this.workerId}] Erro no ciclo de execução:`, err && err.message ? err.message : err);
       }
     };

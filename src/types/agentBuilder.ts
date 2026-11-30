@@ -1,5 +1,47 @@
 export type BrainProfile = 'economico' | 'equilibrado' | 'avancado' | 'economic' | 'balanced' | 'advanced' | '';
 
+export type AgentDataPrivacyPolicy = 'max_privacy' | 'safety_retention';
+export type ModelPrivacyTier = 'max_privacy' | 'safety_retention' | 'incompatible';
+
+export const DEFAULT_AGENT_DATA_PRIVACY_POLICY: AgentDataPrivacyPolicy = 'max_privacy';
+export const MAX_PRIVACY_LABEL = 'Privacidade máxima';
+export const MAX_PRIVACY_SUBTITLE =
+  'Seus dados não ficam armazenados rotineiramente após o processamento.';
+export const SAFETY_RETENTION_LABEL = 'Permitir retenção de segurança';
+export const SAFETY_RETENTION_SUBTITLE =
+  'O provedor poderá armazenar temporariamente solicitações e respostas para prevenção de abusos, sem utilizá-las para treinamento.';
+export const SAFETY_RETENTION_UNAVAILABLE_TEXT =
+  'Aguardando configuração de privacidade na OpenRouter.';
+export const SAFETY_RETENTION_CONFIRMATION_TEXT =
+  'Este modelo pode armazenar temporariamente informações enviadas pela Triverus para fins de segurança. Isso pode incluir documentos e dados financeiros de condomínios. Confirme que sua organização autoriza esse tratamento.';
+
+export interface OpenRouterPrivacyCapabilities {
+  safetyRetentionValidated: boolean;
+  safetyRetentionUnavailableReason: string | null;
+  defaultPolicy: AgentDataPrivacyPolicy;
+  options: {
+    max_privacy: {
+      id: 'max_privacy';
+      label: string;
+      subtitle: string;
+      available: true;
+      requiresZdr: true;
+      dataCollection: 'deny';
+    };
+    safety_retention: {
+      id: 'safety_retention';
+      label: string;
+      subtitle: string;
+      available: boolean;
+      unavailableReason: string | null;
+      requiresAdminAcknowledgment: true;
+      acknowledgmentText: string;
+      dataCollection: 'deny';
+      allowsTraining: false;
+    };
+  };
+}
+
 export interface AgentModelOption {
   id: string;
   name: string;
@@ -30,6 +72,13 @@ export interface AgentSlotData {
   modelId: string;
   isConfigured: boolean;
   capabilities?: Record<string, boolean>;
+  dataPrivacyPolicy?: AgentDataPrivacyPolicy;
+  dataPrivacyAcknowledged?: boolean;
+  dataPrivacyAcknowledgedAt?: string | null;
+  dataPrivacyAcknowledgedBy?: string | null;
+  dataPrivacyUpdatedAt?: string | null;
+  dataPrivacyUpdatedBy?: string | null;
+  dataPrivacyChangeReason?: string;
   updatedAt?: string;
 }
 
@@ -147,48 +196,8 @@ export const AVAILABLE_OWL_AVATARS: OwlAvatarOption[] = [
   },
 ];
 
-export const AVAILABLE_MODELS: AgentModelOption[] = [
-  {
-    id: 'gemini-1.5-pro',
-    name: 'Google Gemini 1.5 Pro',
-    provider: 'Google AI',
-    isAvailable: true,
-    badge: 'Recomendado',
-    description: 'Capacidade máxima de raciocínio lógico, janela de contexto ampliada e alta precisão para documentos longos e auditorias.',
-  },
-  {
-    id: 'gemini-1.5-flash',
-    name: 'Google Gemini 1.5 Flash',
-    provider: 'Google AI',
-    isAvailable: true,
-    badge: 'Alta Velocidade',
-    description: 'Respostas ultrarrápidas com excelente equilíbrio de custo e desempenho para operações ágeis do dia a dia.',
-  },
-  {
-    id: 'claude-3-5-sonnet',
-    name: 'Anthropic Claude 3.5 Sonnet',
-    provider: 'Anthropic',
-    isAvailable: false,
-    badge: 'Não configurado',
-    description: 'Modelo de raciocínio avançado e redação refinada disponível no ecossistema (requer chave dedicada).',
-  },
-  {
-    id: 'gpt-4o',
-    name: 'OpenAI GPT-4o',
-    provider: 'OpenAI',
-    isAvailable: false,
-    badge: 'Não configurado',
-    description: 'Modelo multimodal de alta performance para processamento geral (requer chave dedicada).',
-  },
-  {
-    id: 'llama-3-3-70b',
-    name: 'Meta Llama 3.3 70B',
-    provider: 'Meta AI',
-    isAvailable: false,
-    badge: 'Em breve',
-    description: 'Modelo open-weights de última geração para infraestruturas privadas e computação local.',
-  },
-];
+// Catálogo de modelos agora é carregado exclusivamente de forma dinâmica pela OpenRouter (/api/agents/models)
+export const AVAILABLE_MODELS: AgentModelOption[] = [];
 
 export const MAX_AGENT_ROLE_LENGTH = 34;
 

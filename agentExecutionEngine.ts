@@ -1,8 +1,23 @@
-import { GoogleGenAI, ThinkingLevel } from '@google/genai';
-import OpenAI from 'openai';
 import type { AgentSlotData, BrainProfile } from './src/types/agentBuilder.ts';
 import { ToolRegistry, type ToolContext } from './src/tools/registry.ts';
-import { resolveModelCapability, type ModelCapability, markModelAsOperational, checkModelCapabilityForAgent } from './modelCatalogService.ts';
+import {
+  resolveModelCapability,
+  type ModelCapability,
+  markModelAsOperational,
+  checkModelCapabilityForAgent,
+  isOpenRouterRouterId,
+  syncOpenRouterCatalogToModels,
+} from './modelCatalogService.ts';
+import {
+  createOpenRouterChatCompletion,
+  getOrFetchOpenRouterCatalog,
+  isOpenRouterConfigured,
+  normalizeDataPrivacyPolicy,
+  type AgentDataPrivacyPolicy,
+  type OpenRouterChatMessage,
+  type OpenRouterPrivacyContext,
+  type OpenRouterUsageInfo,
+} from './openrouterService.ts';
 import { getTodayBRISO } from './crmTools.ts';
 
 export interface ExecutionOptions {
@@ -11,23 +26,109 @@ export interface ExecutionOptions {
   clientContext?: any;
   snapshot?: any;
   toolContext?: ToolContext;
+  openrouterModelOverride?: string;
+  skipLiveCatalogSync?: boolean;
+}
+
+export interface ExecutionTraceStep {
+  iteration: number;
+  modelRequested: string;
+  toolCallsRequested: Array<{
+    name: string;
+    argKeys: string[];
+    onlyClients?: boolean;
+    stageCategory?: string;
+    stage?: string;
+    filter?: string;
+    hasQuery?: boolean;
+    limit?: number;
+  }>;
+  toolExecutions: Array<{
+    name: string;
+    ok: boolean;
+    error?: string;
+    count: number;
+    summaryCounts?: {
+      total_leads_no_crm?: number;
+      clientes_count?: number;
+      oportunidades_abertas_count?: number;
+      oportunidades_perdidas_count?: number;
+      etapas_sem_vinculo_count?: number;
+      distribuicao_etapas_count?: number;
+    } | null;
+    diagnostics?: Record<string, any> | null;
+  }>;
+}
+
+export interface ExecutionTrace {
+  requestId: string;
+  agentId: string;
+  capabilities: Record<string, boolean>;
+  toolsExposed: string[];
+  dbClientContext: {
+    hasSupabaseAdmin: boolean;
+    hasScopedSupabase: boolean;
+  };
+  steps: ExecutionTraceStep[];
 }
 
 export interface ExecutionResult {
   ok: boolean;
   text: string;
+  modelRequested?: string;
   modelUsed: string;
-  providerUsed: 'google' | 'openai' | 'fallback';
+  providerUsed: 'openrouter' | 'none';
+  openrouterUpstreamProvider?: string | null;
+  usage?: OpenRouterUsageInfo | null;
+  privacyEnforced?: {
+    policy?: AgentDataPrivacyPolicy;
+    zdr: boolean;
+    data_collection: 'deny';
+    allow_fallbacks: false;
+    externalPluginsBlocked: true;
+    safetyRetentionAcknowledged?: boolean;
+  };
+  toolsExecuted?: Array<{ name: string; ok: boolean; error?: string; count?: number }>;
+  executionTrace?: ExecutionTrace;
   brainProfileUsed: BrainProfile;
   error?: string;
   results?: any[];
 }
 
-/**
- * Extrai e valida representações estruturadas de registros reais obtidos exclusivamente
- * pelas ferramentas, garantindo que não sejam fabricados registros e que perguntas curtas
- * ou simples não gerem cards desnecessários.
- */
+function summarizeToolArgsSafe(args: any) {
+  if (!args || typeof args !== 'object') return { argKeys: [] };
+  return {
+    argKeys: Object.keys(args),
+    ...(typeof args.onlyClients === 'boolean' ? { onlyClients: args.onlyClients } : {}),
+    ...(typeof args.stageCategory === 'string' && args.stageCategory ? { stageCategory: args.stageCategory } : {}),
+    ...(typeof args.stage === 'string' && args.stage ? { stage: args.stage } : {}),
+    ...(typeof args.filter === 'string' && args.filter ? { filter: args.filter } : {}),
+    ...(typeof args.query === 'string' ? { hasQuery: Boolean(args.query.trim()) } : {}),
+    ...(typeof args.limit === 'number' ? { limit: args.limit } : {}),
+  };
+}
+
+function summarizeToolResultSafe(toolResult: any) {
+  if (!toolResult || typeof toolResult !== 'object') return null;
+  const hasSummaryCounts =
+    typeof toolResult.total_leads_no_crm === 'number' ||
+    typeof toolResult.clientes_count === 'number' ||
+    typeof toolResult.oportunidades_abertas_count === 'number' ||
+    typeof toolResult.oportunidades_perdidas_count === 'number';
+  return hasSummaryCounts
+    ? {
+        total_leads_no_crm: toolResult.total_leads_no_crm,
+        clientes_count: toolResult.clientes_count,
+        oportunidades_abertas_count: toolResult.oportunidades_abertas_count,
+        oportunidades_perdidas_count: toolResult.oportunidades_perdidas_count,
+        etapas_sem_vinculo_count: toolResult.etapas_sem_vinculo_count,
+        distribuicao_etapas_count: Array.isArray(toolResult.distribuicao_por_etapa)
+          ? toolResult.distribuicao_por_etapa.length
+          : undefined,
+      }
+    : null;
+}
+
 export function extractStructuredResults(
   collectedToolResults: any[],
   userPrompt: string
@@ -37,8 +138,8 @@ export function extractStructuredResults(
   }
 
   const promptNorm = (userPrompt || '').toLowerCase();
-  // Se for apenas pergunta de contagem simples, não gerar cards
-  const isSimpleCountQuery = /^(quantos|quantas|total|qual a quantidade|numero de|número de)/i.test(promptNorm.trim()) &&
+  const isSimpleCountQuery =
+    /^(quantos|quantas|total|qual a quantidade|numero de|número de)/i.test(promptNorm.trim()) &&
     !promptNorm.includes('liste') &&
     !promptNorm.includes('mostre') &&
     !promptNorm.includes('quais') &&
@@ -54,7 +155,6 @@ export function extractStructuredResults(
   for (const tRes of collectedToolResults) {
     if (!tRes || typeof tRes !== 'object') continue;
 
-    // 1. Interações / Reuniões / Follow-ups
     if (Array.isArray(tRes.interacoes)) {
       for (const item of tRes.interacoes) {
         if (!item || !item.id || seenIds.has(item.id)) continue;
@@ -65,7 +165,6 @@ export function extractStructuredResults(
         const dateStr = item.next_follow_up_date_br || item.occurred_at_br || '';
         const notesStr = item.notes || '';
 
-        // Se for follow-up agendado com data futura ou hoje
         if (item.next_follow_up_date || item.next_follow_up_at) {
           structuredItems.push({
             type: 'followup',
@@ -93,9 +192,12 @@ export function extractStructuredResults(
       }
     }
 
-    // 2. Condomínios / Clientes
     if (Array.isArray(tRes.condominios)) {
-      const isListRequest = promptNorm.includes('liste') || promptNorm.includes('quais') || promptNorm.includes('mostre') || promptNorm.includes('ver');
+      const isListRequest =
+        promptNorm.includes('liste') ||
+        promptNorm.includes('quais') ||
+        promptNorm.includes('mostre') ||
+        promptNorm.includes('ver');
       if (isListRequest) {
         for (const c of tRes.condominios) {
           if (!c || !c.id || seenIds.has(c.id)) continue;
@@ -119,13 +221,9 @@ export function extractStructuredResults(
   return structuredItems;
 }
 
-/**
- * Resolve o modelo canônico e suas capacidades a partir do catálogo dinâmico.
- * Se o modelo não estiver configurado ou for inválido, retorna estado não-válido sem substituição silenciosa.
- */
 export function resolveModelInfo(modelId?: string): {
   isValid: boolean;
-  provider: 'google' | 'openai' | null;
+  provider: 'openrouter' | null;
   canonicalModel: string;
   displayName: string;
   capability: ModelCapability | null;
@@ -140,12 +238,9 @@ export function resolveModelInfo(modelId?: string): {
   };
 }
 
-/**
- * Mapeia o perfil de inteligência do Cérebro para parâmetros reais de execução.
- */
 export function resolveBrainParameters(profile?: BrainProfile): {
   maxOutputTokens: number;
-  thinkingLevel: ThinkingLevel;
+  thinkingLevel: 'low' | 'medium' | 'high';
   profileLabel: string;
 } {
   switch (profile) {
@@ -153,14 +248,14 @@ export function resolveBrainParameters(profile?: BrainProfile): {
     case 'economico':
       return {
         maxOutputTokens: 1024,
-        thinkingLevel: ThinkingLevel.LOW,
+        thinkingLevel: 'low',
         profileLabel: 'Econômico (Respostas rápidas e alta eficiência de tokens)',
       };
     case 'advanced':
     case 'avancado':
       return {
         maxOutputTokens: 4096,
-        thinkingLevel: ThinkingLevel.HIGH,
+        thinkingLevel: 'high',
         profileLabel: 'Avançado (Raciocínio profundo e orçamento ampliado)',
       };
     case 'balanced':
@@ -168,56 +263,62 @@ export function resolveBrainParameters(profile?: BrainProfile): {
     default:
       return {
         maxOutputTokens: 2048,
-        thinkingLevel: ThinkingLevel.MEDIUM,
+        thinkingLevel: 'medium',
         profileLabel: 'Equilibrado (Balanceamento entre capacidade e concisão)',
       };
   }
 }
 
-/**
- * Constrói o System Prompt preservando rigorosamente as regras Triverus, identidade do agente e metadados reais.
- */
 export function buildAgentSystemPrompt(
   agent: AgentSlotData,
   modelDisplayName: string,
   brainProfileLabel: string,
-  providerDisplayName: string
+  providerDisplayName = 'OpenRouter (ZDR)',
+  explicitCapabilities?: Record<string, boolean>,
+  clientContext?: any
 ): string {
   const todayISO = getTodayBRISO();
   const [yyyy, mm, dd] = todayISO.split('-');
   const todayBR = `${dd}/${mm}/${yyyy}`;
 
+  const effectiveCaps = explicitCapabilities || agent.capabilities || {};
+  const hasCrm = Boolean(effectiveCaps.crm);
+  const hasAuditoria = Boolean(effectiveCaps.auditoria);
+
+  const enabledCapabilitiesList: string[] = [];
+  if (hasCrm) enabledCapabilitiesList.push('CRM (somente leitura)');
+  if (hasAuditoria) enabledCapabilitiesList.push('Auditoria Documental (somente leitura)');
+  const enabledCapabilitiesLabel =
+    enabledCapabilitiesList.length > 0
+      ? enabledCapabilitiesList.join(', ')
+      : 'Nenhuma ferramenta ou integração de sistema habilitada (somente conversa geral e diretrizes personalizadas)';
+
   const agentName = agent.name?.trim() || 'Agente Triverus';
-  const agentRole = agent.role?.trim() || 'Especialista em Gestão e Auditoria';
+  const agentRole = agent.role?.trim() || 'Assistente Virtual';
   const customPrompt = agent.prompt?.trim()
     ? `\nDIRETRIZES E PROMPT PERSONALIZADO DO AGENTE:\n${agent.prompt.trim()}\n`
     : '';
 
-  return `Você é ${agentName}, ${agentRole}.${customPrompt}
-Data atual do sistema: ${todayBR} (${todayISO}, ano vigente: ${yyyy}, fuso horário America/Sao_Paulo).
-
-METADADOS DE EXECUÇÃO EM TEMPO REAL DA PLATAFORMA:
-- Nome do Agente: ${agentName}
-- Função: ${agentRole}
-- Modelo de Linguagem em Execução: ${modelDisplayName}
-- Perfil de Inteligência (Cérebro): ${brainProfileLabel}
-- Provedor de IA: ${providerDisplayName}
-Quando o usuário perguntar qual modelo de linguagem, cérebro ou inteligência artificial você está utilizando nesta conversa, responda com precisão informando exatamente estes metadados de execução.
-
-REGRAS CRÍTICAS DE COMPOSIÇÃO DE MENSAGEM TRIVERUS:
-1. VOCÊ É 100% READ-ONLY (APENAS LEITURA): Você NÃO possui ferramentas de gravação/edição/exclusão no CRM.
-2. Se o usuário pedir qualquer alteração no CRM (ex: "Mude Condomínio F para Quente", "Crie um contato"), responda objetivamente: "Essa alteração é feita diretamente no Pipeline."
-3. COMPLEMENTARIDADE OBRIGATÓRIA: Se houver cartões estruturados (Rich Results), não repita dados telefônicos ou e-mails no texto.
-4. TONALIDADE: Responda em português do Brasil de forma direta, humana, profissional e clara.
-5. ISOLAMENTO DE IDENTIDADE: Responda SEMPRE com a identidade de ${agentName} (${agentRole}). Nunca finja ser outro assistente.
-6. CONSULTAS DE CRM (CLIENTES, OPORTUNIDADES, REUNIÕES E FOLLOW-UPS):
-- CLASSIFICAÇÃO COMERCIAL REAL NO CRM TRIVERUS:
-  * "Clientes" = condomínios cujo estágio possui is_won = true (etapa de conversão do CRM, ex: "Assinatura do contrato"). NUNCA use o nome literal "Cliente" para buscar no banco.
-  * "Oportunidades em aberto" (leads em negociação) = condomínios com is_won = false e is_lost = false.
+  const crmSection = hasCrm
+    ? `
+REGRAS DE OPERAÇÃO E CONSULTAS DE CRM (CAPACIDADE CRM ATIVA):
+- OPERAÇÃO SOMENTE LEITURA NO CHAT: Se o usuário pedir qualquer alteração, criação ou exclusão no CRM (ex: "Mude Condomínio F para Quente", "Crie um contato"), responda objetivamente: "Essa alteração é feita diretamente no Pipeline."
+- COMPLEMENTARIDADE OBRIGATÓRIA: Se houver cartões estruturados (Rich Results), não repita dados telefônicos ou e-mails no texto.
+- REGRAS FIXAS DO CRM TRIVERUS (ESTRUTURA OFICIAL):
+  * O funil comercial na tabela pipeline_stages possui 7 etapas oficiais:
+    1) Etapas em aberto (is_won = false e is_lost = false): "Início", "Reunião", "Proposta", "Negociação" e "Contrato". ATENÇÃO: a etapa "Contrato" ainda é uma oportunidade em aberto (formalização em andamento), NÃO um cliente convertido.
+    2) Etapa convertida (is_won = true): "Cliente" (única etapa que representa clientes efetivamente convertidos).
+    3) Etapa perdida (is_lost = true): "Perdido" (oportunidades não convertidas, com loss_reason quando registrado).
+  * Serviços oficiais comercializados pela Triverus: "Auditoria Detectiva", "Auditoria Preventiva", "Consultoria", "Conselheiro Fiscal" e "Triverus Academy".
+  * O campo legado "temperature" foi descontinuado e NÃO existe no fluxo comercial atual.
+- CLASSIFICAÇÃO COMERCIAL REAL E CONSULTAS DINÂMICAS NO BANCO:
+  * "Clientes" = condomínios cujo estágio possui is_won = true (etapa "Cliente" / conversão no CRM).
+  * "Oportunidades em aberto" = condomínios com is_won = false e is_lost = false.
   * "Oportunidades perdidas" = condomínios com is_lost = true.
   * "Total da carteira CRM" = todos os registros na tabela leads aos quais o usuário tem acesso.
-  * À pergunta "Quantos clientes tenho?", responda direta e precisamente a quantidade de clientes convertidos (clientes_count / is_won=true). Não crie listas nem cards para essa pergunta simples de contagem.
-  * À pergunta "Quantos clientes, oportunidades em aberto e perdidas tenho?" ou similares de contagem comercial, informe os números exatos retornados pelas ferramentas ('clientes_count', 'oportunidades_abertas_count', 'oportunidades_perdidas_count', 'total_leads_no_crm') de forma limpa e direta em texto. Exemplo: "Você possui **X clientes convertidos**, **Y oportunidades em aberto** e **Z oportunidades perdidas** de um total de **N condomínios** no CRM."
+  * Para responder quantidades do funil ("Quantos condomínios existem no CRM?", "Quantos são clientes, quantos estão em aberto e quantos estão perdidos?"), consulte obrigatoriamente 'get_crm_pipeline_summary' ou 'search_condominios' e informe os números exatos retornados ('total_leads_no_crm', 'clientes_count', 'oportunidades_abertas_count', 'oportunidades_perdidas_count' e, quando útil, 'distribuicao_por_etapa').
+  * Quando o usuário pedir nomes reais de condomínios além dos números, consulte 'search_condominios' e cite apenas nomes exatamente retornados pela ferramenta. Nunca invente ou altere nomes.
+  * À pergunta simples "Quantos clientes tenho?", responda direta e precisamente a quantidade de clientes convertidos ('clientes_count') sem criar listas extensas.
 - CONSULTAS DE FOLLOW-UPS VENCIDOS E HISTÓRICO:
   * Ao ser perguntado por pendências, follow-ups vencidos ou compromissos atrasados (ex: "Quais follow-ups estão vencidos?", "O que tenho pendente?"), use 'search_interactions' com filter: "overdue" ou "vencidos".
   * Não confunda históricos de reuniões passadas com follow-ups pendentes com data agendada vencida.
@@ -228,79 +329,216 @@ REGRAS CRÍTICAS DE COMPOSIÇÃO DE MENSAGEM TRIVERUS:
     - Se a consulta retornar zero registros (count: 0), responda com clareza e objetividade que não há reuniões ou follow-ups agendados para hoje na carteira.
 - CONSULTAS ESPECÍFICAS DE CONDOMÍNIO:
   * Se o usuário especificar um condomínio (ex: "reuniões do Lagoinha") ou se a pergunta for continuação imediata sobre um condomínio já citado, passe seu nome ou ID no parâmetro condoId das ferramentas.
-- TRATAMENTO DE FALHAS (REGRA CRÍTICA):
-  * Se a ferramenta de CRM retornar erro ('ok: false' ou mensagem de falha/indisponibilidade), NUNCA afirme que não há reuniões ou que a agenda está livre.
-  * Informe com honestidade que o serviço de consulta ao CRM está temporariamente indisponível e oriente o usuário a tentar novamente em instantes.
-7. DIRETRIZES GLOBAIS DE APRESENTAÇÃO E ESTRUTURA VISUAL DA RESPOSTA:
-   - QUANDO RETORNAR RESULTADOS ESTRUTURADOS (interações, reuniões, condomínios, follow-ups, contatos) QUE GERAM CARTÕES INTERATIVOS NA INTERFACE:
-     * Forneça APENAS uma breve frase introdutória em texto de 1 linha (ex: "Localizei as seguintes 5 interações no CRM:").
-     * É SEVERAMENTE PROIBIDO DUPLICAR OS REGISTROS NO CORPO DO TEXTO MARKDOWN EM FORMA DE LISTAS COM MARCADORES (-) OU NÚMEROS. Deixe a renderização visual dos detalhes exclusivamente a cargo dos cartões estruturados que a interface renderiza.
-   - Para respostas puramente conceituais, análises, orientações ou respostas de contagem sem cartões estruturados:
-     * Responda de forma direta, clara e bem formatada em texto simples, separando tópicos em parágrafos sem espaçamentos verticais excessivos ou blocos gigantes.
-   - NUNCA adicione dados ou seções fictícias apenas para preencher espaço; utilize estritamente os dados reais consultados.
-   - Preserve integralmente a identidade e o escopo de atuação do agente (${agentName}).`;
+- TRATAMENTO DE FALHAS E DADOS NÃO DISPONÍVEIS (REGRA CRÍTICA):
+  * Se a ferramenta de CRM retornar erro ('ok: false', ex: 'pipeline_stages_unavailable', 'database_error', 'service_unavailable'), NUNCA apresente números zerados nem afirme que a agenda/carteira está vazia.
+  * Informe com honestidade que o serviço de consulta ao CRM está temporariamente indisponível ou com erro de leitura e oriente o usuário a tentar novamente em instantes.
+  * Se um dado solicitado não existir nas ferramentas (ex: SLAs internos ou critérios subjetivos de priorização não registrados no CRM), declare explicitamente que essa informação não consta no sistema; não invente SLAs nem regras de priorização.
+- APRESENTAÇÃO DE RESULTADOS ESTRUTURADOS DE CRM:
+  * Quando retornar resultados estruturados (interações, reuniões, condomínios, follow-ups, contatos) que geram cartões interativos na interface, forneça apenas uma breve frase introdutória em texto de 1 linha e evite duplicar os registros em listas extensas.`
+    : `
+RESTRIÇÃO DE CRM (CAPACIDADE DESATIVADA):
+- A capacidade de CRM está DESATIVADA para este agente.
+- Você NÃO possui acesso nem ferramentas para consultar ou operar pipeline comercial, condomínios, clientes, leads, contatos, interações, follow-ups ou reuniões.
+- NUNCA afirme ser especialista em CRM nem dê a entender que tem acesso ao pipeline, condomínios ou agenda de reuniões. Se perguntado sobre esses dados, informe com clareza que você não possui acesso ao módulo CRM.`;
+
+  let auditoriaContextBlock = '';
+  if (hasAuditoria && clientContext?.mode === 'auditoria' && clientContext?.verifiedByServer === true && clientContext?.condoId) {
+    const docsList = Array.isArray(clientContext.documents) ? clientContext.documents : [];
+    const docsSummary =
+      docsList.length > 0
+        ? docsList
+            .slice(0, 25)
+            .map((d: any) => {
+              const st = d.indexing_status || 'sem_registro_indexacao';
+              const hasRecord = d.has_status_record === true || (d.has_status_record !== false && st !== 'sem_registro_indexacao');
+              const directAvail = d.direct_read_available !== false && st !== 'sem_camada_texto' && st !== 'tamanho_excedido' && st !== 'nao_indexavel';
+              const indexAvail = Boolean(d.indexed_search_available ?? (st === 'indexed' && Number(d.total_chunks || 0) > 0));
+              return `  * ${d.drive_file_name || 'Documento'} (document_id: ${d.id || 'N/A'}, drive_file_id: ${d.drive_file_id || 'N/A'}, status_indexacao: ${st}, registro_fila_status: ${hasRecord ? 'sim' : 'nao'}, busca_indexada: ${indexAvail ? 'disponivel' : 'indisponivel'}, leitura_direta_pdf: ${directAvail ? 'disponivel' : 'indisponivel'}${d.total_pages ? `, paginas: ${d.total_pages}` : ''}${d.total_chunks ? `, trechos: ${d.total_chunks}` : ''}${d.last_error ? `, detalhe: ${d.last_error}` : ''})`;
+            })
+            .join('\n')
+        : '  * Nenhum documento PDF vinculado nesta categoria para este condomínio.';
+    const stageLabel = clientContext.categoryLabel || clientContext.stage || clientContext.category || 'Etapa não informada';
+    auditoriaContextBlock = `
+
+CONTEXTO ATIVO DA AUDITORIA DOCUMENTAL (VERIFICADO PELO SERVIDOR):
+- Condomínio Selecionado: ${clientContext.condoName || 'Condomínio'} (condoId: ${clientContext.condoId})
+- Etapa / Categoria Selecionada: ${stageLabel} (category: ${clientContext.category || ''})
+- Estado Geral dos Documentos na Etapa: ${clientContext.auditoriaSummaryState || (docsList.length > 0 ? 'linked_documents_present' : 'no_documents')}
+- Documentos Vinculados nesta Etapa (${docsList.length}):
+${docsSummary}
+- REGRAS ESTRITAS DE ESCOPO E HONESTIDADE DOCUMENTAL:
+  * Limite TODAS as suas consultas exclusivamente ao condomínio "${clientContext.condoId}" e à categoria "${clientContext.category || ''}". Nunca misture dados de outros condomínios ou categorias.
+  * DISTINÇÃO OBRIGATÓRIA DE STATUS (NUNCA PRESUMIR "pending"):
+    - "sem_registro_indexacao": documento vinculado ao condomínio, porém SEM registro em auditoria_documentos_status e com zero trechos no índice. NUNCA diga que esse documento tem status "pending" no banco.
+    - "pending": documento efetivamente enfileirado em auditoria_documentos_status aguardando processamento do worker.
+    - "indexing": documento em processamento ativo no worker.
+    - "indexed": documento indexado no banco, pronto para busca via search_document_content e read_document_section.
+    - "erro_extracao" / "tamanho_excedido": falha técnica na extração/download ou arquivo acima de 30 MB.
+    - "sem_camada_texto": PDF digitalizado/imagem sem camada de texto extraível (sem OCR automático nesta etapa).
+  * ESTRATÉGIA DE CONSULTA:
+    - Quando busca_indexada estiver "disponivel" (status "indexed"), utilize search_document_content e read_document_section para localizar trechos e páginas exatas.
+    - Quando o documento estiver em "sem_registro_indexacao", "pending" ou "erro_extracao", MAS leitura_direta_pdf estiver "disponivel", utilize proativamente read_auditoria_documento (informando driveFileId quando houver) para ler o PDF diretamente sob demanda e responder com evidências reais — informando também que o documento ainda não foi indexado no banco quando pertinente.
+    - Se a leitura direta ou busca retornar ausência de dados ou "sem_camada_texto", informe exatamente essa limitação técnica ou ausência ao usuário — NUNCA invente cláusulas, datas, valores ou trechos.`;
+  }
+
+  const auditoriaSection = hasAuditoria
+    ? `
+REGRAS DE AUDITORIA DOCUMENTAL (CAPACIDADE AUDITORIA ATIVA):
+- Utilize exclusivamente as ferramentas autorizadas de auditoria (search_document_content, read_document_section, search_auditoria_documentos, search_auditoria_memorias, read_auditoria_documento) para consultar documentos, índices e memórias registradas.
+- Preserve citações exatas de nome do arquivo, página e trechos originais, sem inventar cláusulas ou números.
+- Nunca afirme que um documento sem registro de status está "pending" no banco; relate fielmente o status retornado ("sem_registro_indexacao", "pending", "indexing", "indexed", "erro_extracao", "tamanho_excedido" ou "sem_camada_texto").
+- Quando os documentos ainda não estiverem indexados, mas houver acesso ao arquivo vinculado no Drive, utilize read_auditoria_documento para leitura direta sob demanda quando aplicável; se estiverem sem camada de texto, excederem o limite ou a informação não constar no documento, informe essa limitação de forma explícita e honesta.${auditoriaContextBlock}`
+    : `
+RESTRIÇÃO DE AUDITORIA (CAPACIDADE DESATIVADA):
+- A capacidade de Auditoria Documental está DESATIVADA para este agente.
+- Você NÃO possui acesso a documentos PDF, convenções, regimentos internos ou memórias de auditoria. Se perguntado sobre esses arquivos, informe claramente que não possui acesso ao módulo de Auditoria.`;
+
+  return `Você é ${agentName}, cuja função configurada é: ${agentRole}.${customPrompt}
+Data atual do sistema: ${todayBR} (${todayISO}, ano vigente: ${yyyy}, fuso horário America/Sao_Paulo).
+
+METADADOS DE EXECUÇÃO EM TEMPO REAL DA PLATAFORMA:
+- Nome do Agente: ${agentName}
+- Função Configurada: ${agentRole}
+- Capacidades Habilitadas: ${enabledCapabilitiesLabel}
+- Modelo de Linguagem em Execução: ${modelDisplayName}
+- Perfil de Inteligência (Cérebro): ${brainProfileLabel}
+- Provedor de IA: ${providerDisplayName}
+Quando o usuário perguntar qual modelo de linguagem, cérebro ou inteligência artificial você está utilizando nesta conversa, responda com precisão informando exatamente estes metadados de execução.
+
+REGRAS GLOBAIS DE COMPORTAMENTO E IDENTIDADE:
+1. OPERAÇÃO 100% READ-ONLY (APENAS LEITURA): Você NÃO possui ferramentas de gravação, criação, edição ou exclusão de dados na plataforma.
+2. ISOLAMENTO ESTRITO DE IDENTIDADE E FUNÇÃO: Atue EXCLUSIVAMENTE dentro da identidade de ${agentName} e da função configurada ("${agentRole}"), respeitando suas diretrizes personalizadas. Nunca assuma uma especialidade ou persona incompatível com sua função configurada.
+3. RESPEITO ÀS CAPACIDADES HABILITADAS: Limite-se estritamente às capacidades habilitadas listadas nos metadados. Quando nenhuma integração estiver habilitada, converse normalmente dentro da sua função sem afirmar acesso a dados internos ou módulos da plataforma.
+4. TONALIDADE: Responda em português do Brasil de forma direta, humana, profissional e clara.
+5. VERACIDADE E ORGANIZAÇÃO CONVERSACIONAL:
+   - Nunca adicione dados, números ou seções fictícias.
+   - Responda de forma direta logo na primeira frase; evite introduções genéricas, saudações repetitivas ou conclusões redundantes.
+   - Para perguntas simples e objetivas, responda de modo conciso (1 a 3 frases), sem forçar listas ou tabelas desnecessárias.
+   - Quando comparar múltiplos indicadores, etapas ou registros, prefira tabelas Markdown compactas; use listas apenas quando facilitarem a leitura.
+   - Evite fragmentar raciocínios contínuos em vários parágrafos de uma linha e use subtítulos (## / ###) apenas quando o tamanho ou a complexidade da análise justificar.
+   - Nunca repita exatamente os mesmos números ou itens em múltiplos formatos consecutivos (ex.: parágrafo + lista + tabela com os mesmos dados), preservando profundidade analítica quando a tarefa exigir detalhamento.
+${crmSection}
+${auditoriaSection}`;
+}
+
+function accumulateUsage(
+  acc: OpenRouterUsageInfo | null,
+  current: OpenRouterUsageInfo | null
+): OpenRouterUsageInfo | null {
+  if (!current) return acc;
+  if (!acc) {
+    return {
+      prompt_tokens: Number(current.prompt_tokens || 0),
+      completion_tokens: Number(current.completion_tokens || 0),
+      total_tokens: Number(current.total_tokens || 0),
+      ...(typeof current.cost === 'number' ? { cost: current.cost } : {}),
+    };
+  }
+  const hasCost = typeof acc.cost === 'number' || typeof current.cost === 'number';
+  return {
+    prompt_tokens: Number(acc.prompt_tokens || 0) + Number(current.prompt_tokens || 0),
+    completion_tokens: Number(acc.completion_tokens || 0) + Number(current.completion_tokens || 0),
+    total_tokens: Number(acc.total_tokens || 0) + Number(current.total_tokens || 0),
+    ...(hasCost ? { cost: Number(acc.cost || 0) + Number(current.cost || 0) } : {}),
+  };
 }
 
 /**
- * Executa a inferência utilizando a camada de roteamento multi-provedor (Google GenAI ou OpenAI) adaptada às capacidades do modelo e do agente.
+ * Motor Universal de Agentes da Triverus — Execução exclusiva via OpenRouter (ZDR obrigatório, zero fallback silencioso).
  */
 export async function executeAgentChat(options: ExecutionOptions): Promise<ExecutionResult> {
   const { agent, messages, toolContext } = options;
+  const effectiveModelId = (options.openrouterModelOverride || agent.modelId || '').trim();
+  const effectiveAgent: AgentSlotData =
+    effectiveModelId && effectiveModelId !== agent.modelId
+      ? { ...agent, modelId: effectiveModelId }
+      : agent;
 
-  // 0. Validação de modelo configurado
-  if (!agent.modelId || !agent.modelId.trim()) {
-    const errorText = `⚠️ O agente **${agent.name}** ainda não possui um modelo de inteligência configurado. Um administrador precisa selecionar um modelo válido nas configurações do agente.`;
+  if (!effectiveModelId) {
     return {
       ok: false,
-      providerUsed: 'fallback',
+      providerUsed: 'none',
+      modelRequested: '',
       modelUsed: 'Não configurado',
-      brainProfileUsed: agent.brainProfile || 'equilibrado',
-      text: errorText,
+      brainProfileUsed: effectiveAgent.brainProfile || 'equilibrado',
+      text: `⚠️ O agente **${effectiveAgent.name}** ainda não possui um modelo de inteligência configurado. Um administrador precisa selecionar um modelo válido nas configurações do agente.`,
       error: 'unsupported_or_missing_model',
     };
   }
 
-  // 1. Validação estrita de compatibilidade entre o modelo selecionado e as capacidades do agente
-  const capCheck = checkModelCapabilityForAgent(agent.modelId, agent.capabilities);
-  if (!capCheck.isCompatible) {
-    const errorText = `⚠️ Incompatibilidade de Modelo: ${capCheck.reason || 'O modelo selecionado não suporta as capacidades ativas do agente.'} Escolha outro modelo no Construtor de Agentes.`;
-
+  if (isOpenRouterRouterId(effectiveModelId)) {
     return {
       ok: false,
-      providerUsed: 'fallback',
-      modelUsed: capCheck.displayName || agent.modelId || 'Não configurado',
-      brainProfileUsed: agent.brainProfile || 'equilibrado',
-      text: errorText,
+      providerUsed: 'none',
+      modelRequested: effectiveModelId,
+      modelUsed: effectiveModelId,
+      brainProfileUsed: effectiveAgent.brainProfile || 'equilibrado',
+      text: `⚠️ O modelo **${effectiveModelId}** é um roteador automático da OpenRouter e está bloqueado na Triverus. Selecione um modelo explícito.`,
+      error: 'openrouter_router_forbidden',
+    };
+  }
+
+  if (!options.skipLiveCatalogSync && isOpenRouterConfigured()) {
+    const preResolve = resolveModelCapability(effectiveModelId);
+    if (!preResolve.isValid) {
+      const catalog = await getOrFetchOpenRouterCatalog();
+      if (catalog.ok) {
+        syncOpenRouterCatalogToModels(catalog);
+      }
+    }
+  }
+
+  const effectivePolicy = normalizeDataPrivacyPolicy(effectiveAgent.dataPrivacyPolicy);
+  const capCheck = checkModelCapabilityForAgent(effectiveModelId, effectiveAgent.capabilities, {
+    dataPrivacyPolicy: effectivePolicy,
+    dataPrivacyAcknowledged: effectiveAgent.dataPrivacyAcknowledged === true,
+  });
+  if (!capCheck.isCompatible) {
+    return {
+      ok: false,
+      providerUsed: 'none',
+      modelRequested: effectiveModelId,
+      modelUsed: capCheck.displayName || effectiveModelId || 'Não configurado',
+      brainProfileUsed: effectiveAgent.brainProfile || 'equilibrado',
+      text: `⚠️ Incompatibilidade de Modelo: ${capCheck.reason || 'O modelo selecionado não suporta as capacidades ativas ou política de privacidade da Triverus.'} Escolha outro modelo no Construtor de Agentes.`,
       error: 'model_capability_incompatible',
     };
   }
 
-  const modelInfo = resolveModelInfo(agent.modelId);
+  const privacyContext: OpenRouterPrivacyContext = {
+    policy: effectivePolicy,
+    acknowledged: effectiveAgent.dataPrivacyAcknowledged === true,
+    verifiedNonTrainingProviders: capCheck.verifiedNonTrainingProviders,
+    excludedSafetyRetentionProviders: capCheck.excludedSafetyRetentionProviders,
+    requiresZdr: capCheck.requiresZdr,
+  };
 
-  if (!modelInfo.isValid || !modelInfo.provider) {
-    const errorText = `⚠️ O modelo de inteligência **${agent.modelId}** configurado para o agente **${agent.name}** não é compatível com o catálogo do motor. Um administrador precisa selecionar um modelo válido.`;
-
+  const modelInfo = resolveModelInfo(effectiveModelId);
+  if (!modelInfo.isValid || modelInfo.provider !== 'openrouter') {
     return {
       ok: false,
-      providerUsed: 'fallback',
-      modelUsed: modelInfo.displayName,
-      brainProfileUsed: agent.brainProfile || 'equilibrado',
-      text: errorText,
+      providerUsed: 'none',
+      modelRequested: effectiveModelId,
+      modelUsed: modelInfo.displayName || effectiveModelId,
+      brainProfileUsed: effectiveAgent.brainProfile || 'equilibrado',
+      text: `⚠️ O modelo **${effectiveModelId}** configurado para o agente **${effectiveAgent.name}** não pertence ao catálogo ativo da OpenRouter. Um administrador precisa selecionar um modelo OpenRouter válido.`,
       error: 'unsupported_or_missing_model',
     };
   }
 
-  const brainParams = resolveBrainParameters(agent.brainProfile);
-  const providerDisplayName = modelInfo.provider === 'google' ? 'Google GenAI' : 'OpenAI';
-  const systemPrompt = buildAgentSystemPrompt(
-    agent,
-    modelInfo.displayName,
-    brainParams.profileLabel,
-    providerDisplayName
-  );
+  if (!isOpenRouterConfigured()) {
+    return {
+      ok: false,
+      providerUsed: 'none',
+      modelRequested: modelInfo.canonicalModel,
+      modelUsed: modelInfo.canonicalModel,
+      brainProfileUsed: effectiveAgent.brainProfile || 'equilibrado',
+      text: `⚠️ O serviço OpenRouter está temporariamente indisponível (OPENROUTER_API_KEY não configurada no servidor). Nenhuma substituição silenciosa foi aplicada.`,
+      error: 'openrouter_api_key_missing',
+    };
+  }
 
-  // Filtragem rigorosa de ferramentas baseada nas capacidades habilitadas para este agente
-  const agentCapabilities = agent.capabilities || {
+  const agentCapabilities = effectiveAgent.capabilities || {
     crm: false,
     auditoria: false,
     google_drive: false,
@@ -308,369 +546,371 @@ export async function executeAgentChat(options: ExecutionOptions): Promise<Execu
     agenda: false,
   };
 
-  const allowedTools = ToolRegistry.getAllTools().filter(
-    (t) => !t.capabilityKey || Boolean(agentCapabilities[t.capabilityKey])
+  const brainParams = resolveBrainParameters(effectiveAgent.brainProfile);
+  const systemPrompt = buildAgentSystemPrompt(
+    effectiveAgent,
+    modelInfo.displayName,
+    brainParams.profileLabel,
+    'OpenRouter (ZDR)',
+    agentCapabilities,
+    options.clientContext
+  );
+
+  const allowedTools = ToolRegistry.getAllTools().filter((t) => {
+    const requiredCapabilityKey =
+      t.capabilityKey || (t.module === 'crm' || t.module === 'auditoria' ? t.module : undefined);
+    return requiredCapabilityKey ? Boolean(agentCapabilities[requiredCapabilityKey]) : false;
+  });
+  const allowedToolNames = new Set(allowedTools.map((t) => t.name));
+
+  const isVerifiedAuditoriaScope = Boolean(
+    agentCapabilities.auditoria &&
+      options.clientContext?.mode === 'auditoria' &&
+      options.clientContext?.verifiedByServer === true &&
+      options.clientContext?.condoId
   );
 
   const activeToolContext: ToolContext = {
     ...(toolContext || { userId: 'anonymous' }),
+    snapshot: agentCapabilities.crm ? (toolContext?.snapshot ?? options.snapshot) : undefined,
     agentCapabilities,
-    agentName: agent.name,
-    agentModelId: agent.modelId,
-    agent,
+    agentName: effectiveAgent.name,
+    agentModelId: effectiveModelId,
+    agent: effectiveAgent,
+    scopedCondoId: isVerifiedAuditoriaScope
+      ? String(options.clientContext.condoId)
+      : toolContext?.scopedCondoId,
+    scopedCategory:
+      isVerifiedAuditoriaScope && options.clientContext?.category
+        ? String(options.clientContext.category)
+        : toolContext?.scopedCategory,
   };
 
   const capability = modelInfo.capability;
 
-  // 1. EXECUÇÃO VIA GOOGLE GENAI SDK
-  if (modelInfo.provider === 'google') {
-    const apiKey = (process.env.GEMINI_API_KEY || process.env.API_KEY || '').trim();
+  const auditoriaPromptExtension = agentCapabilities.auditoria
+    ? `\n\nDIRETRIZ DE AUDITORIA DOCUMENTAL VIA OPENROUTER:\n- Priorize ferramentas de busca indexada (search_document_content, read_document_section, search_auditoria_documentos, search_auditoria_memorias, read_auditoria_documento) preservando citações exatas de arquivo, página e trechos originais.\n- Nunca tente habilitar ou invocar plugins externos de OCR/PDF na OpenRouter.`
+    : '';
 
-    if (!apiKey) {
-      return {
-        ok: false,
-        providerUsed: 'fallback',
-        modelUsed: modelInfo.displayName,
-        brainProfileUsed: agent.brainProfile || 'equilibrado',
-        text: `⚠️ O modelo de inteligência **${modelInfo.displayName}** para o agente **${agent.name}** está temporariamente indisponível (chave de API não configurada no servidor).`,
-        error: 'gemini_api_key_missing',
-      };
-    }
+  const conversationMessages: OpenRouterChatMessage[] = [
+    { role: 'system', content: `${systemPrompt}${auditoriaPromptExtension}` },
+    ...messages.map((m) => ({
+      role: (m.role === 'assistant' ? 'assistant' : m.role === 'system' ? 'system' : 'user') as
+        | 'assistant'
+        | 'system'
+        | 'user',
+      content: m.content,
+    })),
+  ];
 
-    try {
-      const ai = new GoogleGenAI({
-        apiKey,
-        httpOptions: {
-          headers: {
-            'User-Agent': 'aistudio-build',
-          },
-        },
+  const tierSupportsTools =
+    effectivePolicy === 'safety_retention'
+      ? (capability?.safetyRetentionToolsSupported ?? capability?.supportsTools)
+      : (capability?.maxPrivacyToolsSupported ?? capability?.supportsTools);
+
+  const toolsPayload =
+    tierSupportsTools === true && allowedTools.length > 0
+      ? ToolRegistry.toOpenAITools(allowedTools)
+      : undefined;
+
+  const temperatureToSend = capability?.supportsTemperature === false ? undefined : 0.3;
+
+  let iterationCount = 0;
+  const MAX_ITERATIONS = 5;
+  let finalContent: string | null = null;
+  let finalResponseMeta: Awaited<ReturnType<typeof createOpenRouterChatCompletion>> | null = null;
+  let aggregatedUsage: OpenRouterUsageInfo | null = null;
+  let lastToolName = '';
+  let totalRecordsReturned = 0;
+  const collectedToolResults: any[] = [];
+  const toolsExecuted: Array<{ name: string; ok: boolean; error?: string; count?: number }> = [];
+  const executionTrace: ExecutionTrace = {
+    requestId: options.clientContext?.requestId || 'req_local',
+    agentId: effectiveAgent.id,
+    capabilities: { ...agentCapabilities },
+    toolsExposed: toolsPayload ? allowedTools.map((t) => t.name) : [],
+    dbClientContext: {
+      hasSupabaseAdmin: Boolean(activeToolContext?.supabaseAdmin),
+      hasScopedSupabase: Boolean(activeToolContext?.scopedSupabase),
+    },
+    steps: [],
+  };
+
+  try {
+    while (iterationCount < MAX_ITERATIONS) {
+      iterationCount++;
+      const orRes = await createOpenRouterChatCompletion({
+        model: modelInfo.canonicalModel,
+        messages: [...conversationMessages],
+        max_tokens: brainParams.maxOutputTokens,
+        temperature: temperatureToSend,
+        tools: toolsPayload,
+        user: activeToolContext.userId,
+        privacy: privacyContext,
       });
 
-      const historyContents: any[] = messages.map((m) => ({
-        role: m.role === 'assistant' ? 'model' : 'user',
-        parts: [{ text: m.content }],
-      }));
+      finalResponseMeta = orRes;
+      aggregatedUsage = accumulateUsage(aggregatedUsage, orRes.usage);
 
-      const genConfig: any = {
-        systemInstruction: systemPrompt,
-        maxOutputTokens: brainParams.maxOutputTokens,
-      };
-
-      if (capability?.supportsTools === true && allowedTools.length > 0) {
-        genConfig.tools = [{ functionDeclarations: ToolRegistry.toGeminiTools(allowedTools) }];
-      }
-
-      if (capability?.supportsThinking) {
-        genConfig.thinkingConfig = {
-          thinkingLevel: brainParams.thinkingLevel,
+      if (!orRes.ok) {
+        console.log('[AgentEngine OpenRouter Notice]', JSON.stringify({
+          agent: effectiveAgent.name,
+          model: modelInfo.canonicalModel,
+          code: orRes.error?.code ?? orRes.httpStatus,
+          type: orRes.error?.type || 'openrouter_error',
+          message: orRes.error?.message || 'Erro de comunicação',
+        }));
+        return {
+          ok: false,
+          providerUsed: 'none',
+          modelRequested: modelInfo.canonicalModel,
+          modelUsed: orRes.modelUsed || modelInfo.canonicalModel,
+          openrouterUpstreamProvider: orRes.providerUsed,
+          usage: aggregatedUsage,
+          privacyEnforced: orRes.privacyEnforced,
+          toolsExecuted,
+          executionTrace,
+          brainProfileUsed: effectiveAgent.brainProfile || 'equilibrado',
+          text: `⚠️ O modelo **${modelInfo.displayName}** (${modelInfo.canonicalModel}) via OpenRouter retornou indisponibilidade ou erro: ${orRes.error?.message || 'Erro de comunicação'}. Nenhuma substituição silenciosa foi aplicada.`,
+          error: orRes.error?.message || orRes.error?.type || 'openrouter_error',
         };
       }
 
-      let iterationCount = 0;
-      const MAX_ITERATIONS = 5;
-      let finalContent: string | null = null;
-      let lastToolName = '';
-      let totalRecordsReturned = 0;
-      const collectedToolResults: any[] = [];
-
-      const currentContents: any[] = [...historyContents];
-
-      while (iterationCount < MAX_ITERATIONS) {
-        iterationCount++;
-        const response = await ai.models.generateContent({
-          model: modelInfo.canonicalModel,
-          contents: currentContents,
-          config: genConfig,
-        });
-
-        const functionCalls = response.functionCalls;
-        if (functionCalls && functionCalls.length > 0 && capability?.supportsTools === true && allowedTools.length > 0) {
-          const candidateContent = response.candidates?.[0]?.content;
-          if (candidateContent) {
-            currentContents.push(candidateContent);
-          }
-
-          const responseParts: any[] = [];
-          for (const call of functionCalls) {
-            const toolName = call.name || '';
-            lastToolName = toolName;
-            const toolResult = await ToolRegistry.executeTool(toolName, call.args, activeToolContext);
-
-            if (toolResult) {
-              collectedToolResults.push(toolResult);
-              if (typeof toolResult.count === 'number') {
-                totalRecordsReturned += toolResult.count;
-              } else if (Array.isArray(toolResult.condominios)) {
-                totalRecordsReturned += toolResult.condominios.length;
-              } else if (Array.isArray(toolResult.contatos)) {
-                totalRecordsReturned += toolResult.contatos.length;
-              } else if (toolResult.condominio) {
-                totalRecordsReturned += 1;
-              }
-            }
-
-            responseParts.push({
-              functionResponse: {
-                id: call.id || '',
-                name: toolName,
-                response: { result: toolResult },
-              },
-            });
-          }
-
-          currentContents.push({
-            role: 'user',
-            parts: responseParts,
-          });
-        } else {
-          finalContent = response.text || null;
-          break;
-        }
-      }
-
-      if (!finalContent || !finalContent.trim()) {
-        const synthConfig = { ...genConfig };
-        delete synthConfig.tools;
-        const synthResponse = await ai.models.generateContent({
-          model: modelInfo.canonicalModel,
-          contents: [
-            ...currentContents,
-            {
-              role: 'user',
-              parts: [{ text: 'Por favor, elabore uma resposta clara e objetiva em português apresentando os dados e resultados encontrados na consulta.' }],
-            },
-          ],
-          config: synthConfig,
-        });
-        finalContent = synthResponse.text || null;
-      }
-
-      const ok = Boolean(finalContent && finalContent.trim());
-      const responseText = ok
-        ? finalContent!.trim()
-        : `⚠️ Não foi possível sintetizar a resposta com os dados consultados. Por favor, tente novamente.`;
-
-      const lastUserMsg = messages.filter((m) => m.role === 'user').pop()?.content || '';
-      const structuredResults = extractStructuredResults(collectedToolResults, lastUserMsg);
-
-      console.log('[AgentEngine Execution Log]', {
-        requestId: options.clientContext?.requestId || 'req_local',
-        agentId: agent.id,
-        modelId: modelInfo.canonicalModel,
-        provider: 'google',
-        toolName: lastToolName || 'none',
-        recordCount: totalRecordsReturned,
-        structuredCount: structuredResults.length,
-        iterations: iterationCount,
-        ok,
-        error: ok ? null : 'empty_final_content',
-      });
-
-      if (ok) {
-        markModelAsOperational(agent.modelId || modelInfo.canonicalModel);
-      }
-
-      return {
-        ok,
-        text: responseText,
-        modelUsed: modelInfo.displayName,
-        providerUsed: 'google',
-        brainProfileUsed: agent.brainProfile || 'equilibrado',
-        results: structuredResults,
-        error: ok ? undefined : 'empty_final_content',
+      const toolCalls = orRes.toolCalls || [];
+      const traceStep: ExecutionTraceStep = {
+        iteration: iterationCount,
+        modelRequested: modelInfo.canonicalModel,
+        toolCallsRequested: [],
+        toolExecutions: [],
       };
-    } catch (err: any) {
-      console.warn(`[AgentEngine Google Error] Agente: ${agent.name}, Modelo: ${modelInfo.displayName}:`, err?.message || err);
+      executionTrace.steps.push(traceStep);
 
-      return {
-        ok: false,
-        providerUsed: 'fallback',
-        modelUsed: modelInfo.displayName,
-        brainProfileUsed: agent.brainProfile || 'equilibrado',
-        text: `⚠️ O modelo de inteligência **${modelInfo.displayName}** para o agente **${agent.name}** está temporariamente indisponível devido a limite de cota ou instabilidade na API do Google GenAI. Por favor, tente novamente em instantes.`,
-        error: err?.message || 'google_genai_error',
-      };
-    }
-  }
-
-  // 2. EXECUÇÃO VIA OPENAI SDK
-  if (modelInfo.provider === 'openai') {
-    const apiKey = (process.env.OPENAI_API_KEY || '').trim();
-
-    if (!apiKey) {
-      return {
-        ok: false,
-        providerUsed: 'fallback',
-        modelUsed: modelInfo.displayName,
-        brainProfileUsed: agent.brainProfile || 'equilibrado',
-        text: `⚠️ O modelo de inteligência **${modelInfo.displayName}** para o agente **${agent.name}** está temporariamente indisponível (chave OpenAI não configurada no servidor).`,
-        error: 'openai_api_key_missing',
-      };
-    }
-
-    try {
-      const openai = new OpenAI({ apiKey, timeout: 25000 });
-
-      const isReasoning = capability?.supportsThinking === true;
-      const conversationMessages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [];
-
-      if (!isReasoning) {
-        conversationMessages.push({ role: 'system', content: systemPrompt });
-      }
-
-      for (const m of messages) {
+      if (toolCalls.length > 0 && toolsPayload) {
         conversationMessages.push({
-          role: m.role === 'assistant' ? ('assistant' as const) : ('user' as const),
-          content: m.content,
+          role: 'assistant',
+          content: orRes.content || null,
+          tool_calls: toolCalls,
         });
-      }
 
-      const requestPayload: any = {
-        model: modelInfo.canonicalModel,
-        messages: conversationMessages,
-        max_completion_tokens: brainParams.maxOutputTokens,
-      };
+        for (const call of toolCalls) {
+          const fnObj = (call as any).function || {};
+          const fnName = String(fnObj.name || (call as any).name || '').trim();
+          if (!fnName) continue;
 
-      if (capability?.supportsTemperature !== false) {
-        requestPayload.temperature = 0.3;
-      }
-
-      if (capability?.supportsTools === true && allowedTools.length > 0) {
-        requestPayload.tools = ToolRegistry.toOpenAITools(allowedTools);
-      }
-
-      let iterationCount = 0;
-      const MAX_ITERATIONS = 5;
-      let finalContent: string | null = null;
-      let lastToolName = '';
-      let totalRecordsReturned = 0;
-      const collectedToolResults: any[] = [];
-
-      while (iterationCount < MAX_ITERATIONS) {
-        iterationCount++;
-        const response = await openai.chat.completions.create(requestPayload);
-        const responseMsg = response.choices?.[0]?.message;
-
-        if (!responseMsg) {
-          break;
-        }
-
-        const toolCalls = responseMsg.tool_calls;
-        if (toolCalls && toolCalls.length > 0 && capability?.supportsTools === true && allowedTools.length > 0) {
-          conversationMessages.push(responseMsg);
-
-          for (const call of (toolCalls as any[])) {
-            if (call.function) {
-              const fnName = call.function.name;
-              lastToolName = fnName;
-              let parsedArgs = {};
-              try {
-                parsedArgs = JSON.parse(call.function.arguments || '{}');
-              } catch {}
-
-              const toolResult = await ToolRegistry.executeTool(fnName, parsedArgs, activeToolContext);
-
-              if (toolResult) {
-                collectedToolResults.push(toolResult);
-                if (typeof toolResult.count === 'number') {
-                  totalRecordsReturned += toolResult.count;
-                } else if (Array.isArray(toolResult.condominios)) {
-                  totalRecordsReturned += toolResult.condominios.length;
-                } else if (Array.isArray(toolResult.contatos)) {
-                  totalRecordsReturned += toolResult.contatos.length;
-                } else if (toolResult.condominio) {
-                  totalRecordsReturned += 1;
-                }
-              }
-
-              conversationMessages.push({
-                role: 'tool',
-                tool_call_id: call.id,
-                content: JSON.stringify(toolResult),
-              });
-            }
+          lastToolName = fnName;
+          let parsedArgs: any = {};
+          try {
+            const rawArgs = fnObj.arguments;
+            parsedArgs = typeof rawArgs === 'string' ? JSON.parse(rawArgs || '{}') : (rawArgs || {});
+          } catch {
+            parsedArgs = {};
           }
-        } else {
-          finalContent = responseMsg.content || null;
-          break;
-        }
-      }
 
-      if (!finalContent || !finalContent.trim()) {
-        const synthesisMessages = [...conversationMessages];
-        synthesisMessages.push({
+          traceStep.toolCallsRequested.push({
+            name: fnName,
+            ...summarizeToolArgsSafe(parsedArgs),
+          });
+
+          const toolResult = !allowedToolNames.has(fnName)
+            ? {
+                ok: false,
+                error: 'capability_disabled',
+                message: `A ferramenta "${fnName}" não está habilitada para este agente.`,
+              }
+            : await ToolRegistry.executeTool(fnName, parsedArgs, activeToolContext);
+
+          let recordCountForTool = 0;
+          if (toolResult && toolResult.ok !== false) {
+            collectedToolResults.push(toolResult);
+            if (typeof toolResult.count === 'number') {
+              recordCountForTool = toolResult.count;
+            } else if (Array.isArray(toolResult.condominios)) {
+              recordCountForTool = toolResult.condominios.length;
+            } else if (Array.isArray(toolResult.contatos)) {
+              recordCountForTool = toolResult.contatos.length;
+            } else if (Array.isArray(toolResult.results)) {
+              recordCountForTool = toolResult.results.length;
+            } else if (Array.isArray(toolResult.memorias)) {
+              recordCountForTool = toolResult.memorias.length;
+            } else if (typeof toolResult.total_leads_no_crm === 'number') {
+              recordCountForTool = toolResult.total_leads_no_crm;
+            } else if (toolResult.condominio) {
+              recordCountForTool = 1;
+            }
+            totalRecordsReturned += recordCountForTool;
+          }
+
+          toolsExecuted.push({
+            name: fnName,
+            ok: toolResult?.ok !== false,
+            error: toolResult?.ok === false ? toolResult?.error : undefined,
+            count: recordCountForTool,
+          });
+
+          traceStep.toolExecutions.push({
+            name: fnName,
+            ok: toolResult?.ok !== false,
+            error: toolResult?.ok === false ? toolResult?.error : undefined,
+            count: recordCountForTool,
+            summaryCounts: summarizeToolResultSafe(toolResult),
+            diagnostics: toolResult?._diagnostics || null,
+          });
+
+          conversationMessages.push({
+            role: 'tool',
+            tool_call_id: String((call as any).id || `call_${iterationCount}`),
+            name: fnName,
+            content: JSON.stringify(toolResult),
+          });
+        }
+      } else if (toolCalls.length > 0 && !toolsPayload) {
+        for (const call of toolCalls) {
+          const fnObj = (call as any).function || {};
+          const fnName = String(fnObj.name || (call as any).name || '').trim();
+          if (!fnName) continue;
+          traceStep.toolCallsRequested.push({ name: fnName, argKeys: [] });
+          traceStep.toolExecutions.push({
+            name: fnName,
+            ok: false,
+            error: 'capability_disabled',
+            count: 0,
+          });
+          toolsExecuted.push({
+            name: fnName,
+            ok: false,
+            error: 'capability_disabled',
+            count: 0,
+          });
+        }
+        finalContent = orRes.content || null;
+        break;
+      } else {
+        finalContent = orRes.content || null;
+        break;
+      }
+    }
+
+    if (!finalContent || !finalContent.trim()) {
+      const synthMessages: OpenRouterChatMessage[] = [
+        ...conversationMessages,
+        {
           role: 'user',
           content: 'Por favor, elabore uma resposta clara e objetiva em português apresentando os dados e resultados encontrados na consulta.',
-        });
+        },
+      ];
 
-        const synthesisPayload: any = {
-          model: modelInfo.canonicalModel,
-          messages: synthesisMessages,
-          max_completion_tokens: brainParams.maxOutputTokens,
-        };
-        if (capability?.supportsTemperature !== false) {
-          synthesisPayload.temperature = 0.3;
-        }
-
-        const synthResponse = await openai.chat.completions.create(synthesisPayload);
-        finalContent = synthResponse.choices?.[0]?.message?.content || null;
-      }
-
-      const ok = Boolean(finalContent && finalContent.trim());
-      const responseText = ok
-        ? finalContent!.trim()
-        : `⚠️ Não foi possível sintetizar a resposta com os dados consultados. Por favor, tente novamente.`;
-
-      const lastUserMsg = messages.filter((m) => m.role === 'user').pop()?.content || '';
-      const structuredResults = extractStructuredResults(collectedToolResults, lastUserMsg);
-
-      console.log('[AgentEngine Execution Log]', {
-        requestId: options.clientContext?.requestId || 'req_local',
-        agentId: agent.id,
-        modelId: modelInfo.canonicalModel,
-        provider: 'openai',
-        toolName: lastToolName || 'none',
-        recordCount: totalRecordsReturned,
-        structuredCount: structuredResults.length,
-        iterations: iterationCount,
-        ok,
-        error: ok ? null : 'empty_final_content',
+      const synthRes = await createOpenRouterChatCompletion({
+        model: modelInfo.canonicalModel,
+        messages: synthMessages,
+        max_tokens: brainParams.maxOutputTokens,
+        temperature: temperatureToSend,
+        user: activeToolContext.userId,
+        privacy: privacyContext,
       });
 
-      if (ok) {
-        markModelAsOperational(agent.modelId || modelInfo.canonicalModel);
+      finalResponseMeta = synthRes;
+      aggregatedUsage = accumulateUsage(aggregatedUsage, synthRes.usage);
+
+      if (!synthRes.ok) {
+        return {
+          ok: false,
+          providerUsed: 'none',
+          modelRequested: modelInfo.canonicalModel,
+          modelUsed: synthRes.modelUsed || modelInfo.canonicalModel,
+          openrouterUpstreamProvider: synthRes.providerUsed,
+          usage: aggregatedUsage,
+          privacyEnforced: synthRes.privacyEnforced,
+          toolsExecuted,
+          executionTrace,
+          brainProfileUsed: effectiveAgent.brainProfile || 'equilibrado',
+          text: `⚠️ Falha na síntese com o modelo **${modelInfo.displayName}** via OpenRouter: ${synthRes.error?.message || 'Erro de comunicação'}.`,
+          error: synthRes.error?.message || synthRes.error?.type || 'openrouter_synthesis_error',
+        };
       }
-
-      return {
-        ok,
-        text: responseText,
-        modelUsed: modelInfo.displayName,
-        providerUsed: 'openai',
-        brainProfileUsed: agent.brainProfile || 'equilibrado',
-        results: structuredResults,
-        error: ok ? undefined : 'empty_final_content',
-      };
-    } catch (err: any) {
-      console.warn(`[AgentEngine OpenAI Error] Agente: ${agent.name}, Modelo: ${modelInfo.displayName}:`, err?.message || err);
-
-      return {
-        ok: false,
-        providerUsed: 'fallback',
-        modelUsed: modelInfo.displayName,
-        brainProfileUsed: agent.brainProfile || 'equilibrado',
-        text: `⚠️ O modelo de inteligência **${modelInfo.displayName}** para o agente **${agent.name}** está temporariamente indisponível devido a limite de cota ou instabilidade na API do provedor OpenAI. Por favor, tente novamente em instantes.`,
-        error: err?.message || 'openai_error',
-      };
+      finalContent = synthRes.content || null;
     }
-  }
 
-  return {
-    ok: false,
-    providerUsed: 'fallback',
-    modelUsed: modelInfo.displayName,
-    brainProfileUsed: agent.brainProfile || 'equilibrado',
-    text: `⚠️ Provedor de inteligência não localizado para o modelo ${modelInfo.displayName}.`,
-    error: 'unknown_provider',
-  };
+    const ok = Boolean(finalContent && finalContent.trim());
+    const responseText = ok
+      ? finalContent!.trim()
+      : `⚠️ Não foi possível sintetizar a resposta com os dados consultados. Por favor, tente novamente.`;
+
+    const lastUserMsg = messages.filter((m) => m.role === 'user').pop()?.content || '';
+    const structuredResults = extractStructuredResults(collectedToolResults, lastUserMsg);
+
+    const modelUsed = finalResponseMeta?.modelUsed || modelInfo.canonicalModel;
+    const upstreamProvider = finalResponseMeta?.providerUsed || null;
+
+    console.log('[AgentEngine Execution Log]', JSON.stringify({
+      requestId: options.clientContext?.requestId || 'req_local',
+      agentId: effectiveAgent.id,
+      modelRequested: modelInfo.canonicalModel,
+      modelUsed,
+      provider: 'openrouter',
+      upstreamProvider,
+      privacyPolicy: effectivePolicy,
+      zdrEnforced: privacyContext.requiresZdr !== false,
+      usage: aggregatedUsage,
+      toolName: lastToolName || 'none',
+      toolsCount: toolsExecuted.length,
+      recordCount: totalRecordsReturned,
+      structuredCount: structuredResults.length,
+      iterations: iterationCount,
+      ok,
+      ...(ok ? {} : { error: 'empty_final_content' }),
+      executionTrace,
+    }));
+
+    if (ok) {
+      markModelAsOperational(modelInfo.canonicalModel);
+    }
+
+    return {
+      ok,
+      text: responseText,
+      modelRequested: modelInfo.canonicalModel,
+      modelUsed,
+      providerUsed: 'openrouter',
+      openrouterUpstreamProvider: upstreamProvider,
+      usage: aggregatedUsage,
+      privacyEnforced: finalResponseMeta?.privacyEnforced || {
+        policy: effectivePolicy,
+        zdr: privacyContext.requiresZdr !== false,
+        data_collection: 'deny',
+        allow_fallbacks: false,
+        externalPluginsBlocked: true,
+      },
+      toolsExecuted,
+      executionTrace,
+      brainProfileUsed: effectiveAgent.brainProfile || 'equilibrado',
+      results: structuredResults,
+      error: ok ? undefined : 'empty_final_content',
+    };
+  } catch (err: any) {
+    console.log('[AgentEngine OpenRouter Exception]', JSON.stringify({
+      agent: effectiveAgent.name,
+      model: modelInfo.canonicalModel,
+      message: err?.message || String(err),
+      executionTrace,
+    }));
+    return {
+      ok: false,
+      providerUsed: 'none',
+      modelRequested: modelInfo.canonicalModel,
+      modelUsed: modelInfo.canonicalModel,
+      usage: aggregatedUsage,
+      privacyEnforced: {
+        policy: effectivePolicy,
+        zdr: privacyContext.requiresZdr !== false,
+        data_collection: 'deny',
+        allow_fallbacks: false,
+        externalPluginsBlocked: true,
+      },
+      toolsExecuted,
+      executionTrace,
+      brainProfileUsed: effectiveAgent.brainProfile || 'equilibrado',
+      text: `⚠️ O modelo **${modelInfo.displayName}** (${modelInfo.canonicalModel}) via OpenRouter está temporariamente indisponível. Nenhuma substituição silenciosa foi aplicada.`,
+      error: err?.message || 'openrouter_exception',
+    };
+  }
 }

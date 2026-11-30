@@ -16,6 +16,10 @@ import {
   writeFallbackAgents,
   writeFallbackAssignments,
 } from '../agentService.js';
+import {
+  registerOpenRouterModelsForTesting,
+  clearOpenRouterModelsForTesting,
+} from '../modelCatalogService.js';
 
 describe('Triverus 5 Global Agents Real HTTP Integration Tests with Function Calling', () => {
   const adminUserId = 'user_admin_super';
@@ -26,6 +30,26 @@ describe('Triverus 5 Global Agents Real HTTP Integration Tests with Function Cal
   let server;
 
   before(async () => {
+    clearOpenRouterModelsForTesting();
+    registerOpenRouterModelsForTesting([
+      {
+        id: 'google/gemini-2.5-pro',
+        displayName: 'Google: Gemini 2.5 Pro',
+        supportsTools: true,
+        supportsThinking: true,
+        zdrCompatible: true,
+        eligibleForAccount: true,
+      },
+      {
+        id: 'google/gemini-2.5-flash',
+        displayName: 'Google: Gemini 2.5 Flash',
+        supportsTools: true,
+        supportsThinking: true,
+        zdrCompatible: true,
+        eligibleForAccount: true,
+      },
+    ]);
+
     writeFallbackAgents([
       {
         id: 'global_ag_tributario',
@@ -34,7 +58,7 @@ describe('Triverus 5 Global Agents Real HTTP Integration Tests with Function Cal
         role: 'Auditor Fiscal Senior',
         prompt: 'Atue exclusivamente consultando dados de condomínios e notas fiscais.',
         brainProfile: 'avancado',
-        modelId: 'gemini-1.5-pro',
+        modelId: 'google/gemini-2.5-pro',
         avatarUrl: '',
         isConfigured: true,
         isOfficial: false,
@@ -222,6 +246,7 @@ describe('Triverus 5 Global Agents Real HTTP Integration Tests with Function Cal
   });
 
   after(async () => {
+    clearOpenRouterModelsForTesting();
     if (server) {
       await new Promise((resolve) => server.close(resolve));
     }
@@ -270,7 +295,7 @@ describe('Triverus 5 Global Agents Real HTTP Integration Tests with Function Cal
         role: 'Consultor Normativo',
         prompt: 'Atue interpretando o regimento.',
         brainProfile: 'economic',
-        modelId: 'gemini-3.8-flash',
+        modelId: 'google/gemini-2.5-flash',
       }),
     });
     assert.equal(res.status, 200);

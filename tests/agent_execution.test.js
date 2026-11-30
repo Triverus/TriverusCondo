@@ -1,4 +1,4 @@
-import { test, describe, beforeEach } from 'node:test';
+import { test, describe, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   getGlobalAgents,
@@ -10,8 +10,6 @@ import {
   removeGlobalAssignment,
   getCustomAgentsForUser,
   getCustomAgentById,
-  saveCustomAgentForUser,
-  deleteCustomAgentForUser,
   writeFallbackAgents,
   writeFallbackAssignments,
 } from '../agentService.js';
@@ -19,17 +17,48 @@ import {
   resolveModelInfo,
   resolveBrainParameters,
   buildAgentSystemPrompt,
-  executeAgentChat
+  executeAgentChat,
 } from '../agentExecutionEngine.js';
-import { resolveAvatarForSlot, SLOT_AVATARS } from '../agentService.js';
+import {
+  registerOpenRouterModelsForTesting,
+  clearOpenRouterModelsForTesting,
+} from '../modelCatalogService.js';
+import { resolveAvatarForSlot } from '../agentService.js';
 
-describe('Triverus 5 Global Agents Architecture & Security Engine Tests', () => {
+describe('Triverus 5 Global Agents Architecture & Security Engine Tests (OpenRouter)', () => {
   const adminUserId = 'admin_user_principal';
   const collaboratorUserId = 'colaborador_comum_123';
   const inactiveUserId = 'user_inactive_account_999';
 
   beforeEach(() => {
-    // Reset fallback stores to known clean state with 1 test agent in slot 1
+    clearOpenRouterModelsForTesting();
+    registerOpenRouterModelsForTesting([
+      {
+        id: 'google/gemini-2.5-pro',
+        displayName: 'Google: Gemini 2.5 Pro',
+        supportsTools: true,
+        supportsThinking: true,
+        zdrCompatible: true,
+        eligibleForAccount: true,
+      },
+      {
+        id: 'google/gemini-2.5-flash',
+        displayName: 'Google: Gemini 2.5 Flash',
+        supportsTools: true,
+        supportsThinking: true,
+        zdrCompatible: true,
+        eligibleForAccount: true,
+      },
+      {
+        id: 'openai/gpt-4o-mini',
+        displayName: 'OpenAI: GPT-4o Mini',
+        supportsTools: true,
+        supportsThinking: false,
+        zdrCompatible: true,
+        eligibleForAccount: true,
+      },
+    ]);
+
     writeFallbackAgents([
       {
         id: 'global_agent_1',
@@ -38,12 +67,12 @@ describe('Triverus 5 Global Agents Architecture & Security Engine Tests', () => 
         role: 'Auditor Fiscal Senior',
         prompt: 'Analise notas fiscais e relatórios contábeis com precisão.',
         brainProfile: 'equilibrado',
-        modelId: 'gemini-1.5-pro',
+        modelId: 'google/gemini-2.5-pro',
         avatarUrl: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=256&q=80',
         isConfigured: true,
         isOfficial: false,
         updatedAt: new Date().toISOString(),
-      }
+      },
     ]);
     writeFallbackAssignments([
       {
@@ -53,8 +82,12 @@ describe('Triverus 5 Global Agents Architecture & Security Engine Tests', () => 
         categoryLabel: 'Chat Triverus',
         assignedBy: adminUserId,
         assignedAt: new Date().toISOString(),
-      }
+      },
     ]);
+  });
+
+  afterEach(() => {
+    clearOpenRouterModelsForTesting();
   });
 
   test('1. Administrador cria e configura agente global em slot válido (1..5)', async () => {
@@ -66,7 +99,7 @@ describe('Triverus 5 Global Agents Architecture & Security Engine Tests', () => 
         role: 'Consultor Jurídico',
         prompt: 'Interprete cláusulas da convenção condominial.',
         brainProfile: 'avancado',
-        modelId: 'gemini-1.5-pro',
+        modelId: 'google/gemini-2.5-pro',
       },
       adminUserId,
       null
@@ -83,7 +116,6 @@ describe('Triverus 5 Global Agents Architecture & Security Engine Tests', () => 
   });
 
   test('2. Limite máximo estrito de 5 agentes globais (rejeita criação além de 5)', async () => {
-    // Preenche todos os 5 slots
     for (let slot = 2; slot <= 5; slot++) {
       await saveGlobalAgent(
         {
@@ -100,7 +132,6 @@ describe('Triverus 5 Global Agents Architecture & Security Engine Tests', () => 
     const fullList = await getGlobalAgents(null);
     assert.equal(fullList.length, 5);
 
-    // Tentativa de criar o 6º agente deve ser rejeitada
     await assert.rejects(
       async () => {
         await saveGlobalAgent(
@@ -176,7 +207,6 @@ describe('Triverus 5 Global Agents Architecture & Security Engine Tests', () => 
     assert.equal(assignment1.target, 'chat');
     assert.equal(assignment1.agentId, 'global_agent_1');
 
-    // Cria e atribui um segundo agente para o Chat
     await saveGlobalAgent(
       {
         id: 'global_agent_2',
@@ -184,7 +214,7 @@ describe('Triverus 5 Global Agents Architecture & Security Engine Tests', () => 
         name: 'Especialista em Convenção',
         role: 'Consultor Jurídico',
         prompt: 'Interprete cláusulas da convenção condominial.',
-        modelId: 'gemini-1.5-pro',
+        modelId: 'google/gemini-2.5-pro',
       },
       adminUserId,
       null
@@ -222,7 +252,6 @@ describe('Triverus 5 Global Agents Architecture & Security Engine Tests', () => 
     assert.equal(assignment1.target, 'auditoria');
     assert.equal(assignment1.categoryKey, 'convencao');
 
-    // Atribuir um novo agente para a mesma categoria 'convencao' substitui o anterior
     const assignment2 = await saveGlobalAssignment(
       {
         agentId: 'global_agent_2',
@@ -265,44 +294,52 @@ describe('Triverus 5 Global Agents Architecture & Security Engine Tests', () => 
     );
   });
 
-  test('10. Roteamento de modelos e injeção do Prompt Personalizado no Sistema', () => {
+  test('10. Roteamento OpenRouter e injeção do Prompt Personalizado no Sistema', () => {
     const agent = {
       name: 'Auditor Tributário do CRM',
       role: 'Auditor Fiscal Senior',
       prompt: 'Analise notas fiscais e relatórios contábeis com precisão.',
     };
 
-    const sysPrompt = buildAgentSystemPrompt(agent, 'Gemini 1.5 Pro', 'Avançado', 'Google GenAI');
+    const sysPrompt = buildAgentSystemPrompt(agent, 'Google: Gemini 2.5 Pro', 'Avançado', 'OpenRouter (ZDR)');
 
     assert.ok(sysPrompt.includes('Auditor Tributário do CRM'));
     assert.ok(sysPrompt.includes('Auditor Fiscal Senior'));
     assert.ok(sysPrompt.includes('Analise notas fiscais e relatórios contábeis com precisão.'));
 
-    const geminiInfo = resolveModelInfo('gemini-1.5-pro');
-    assert.equal(geminiInfo.provider, 'google');
+    const geminiInfo = resolveModelInfo('google/gemini-2.5-pro');
+    assert.equal(geminiInfo.isValid, true);
+    assert.equal(geminiInfo.provider, 'openrouter');
 
     const brainParams = resolveBrainParameters('advanced');
     assert.equal(brainParams.maxOutputTokens, 4096);
   });
 
-  test('11. Preservação da identidade do agente em fallbacks sem vazar marcas anteriores', async () => {
-    const customAgent = {
-      id: 'agent_slot_3',
-      name: 'Especialista Contábil',
-      role: 'Consultor Financeiro',
-      prompt: 'Atue analisando balancetes.',
-      brainProfile: 'equilibrado',
-      modelId: 'gemini-3.8-flash',
-    };
+  test('11. Execução bloqueada sem vazamento de marcas anteriores quando OpenRouter não está configurada', async () => {
+    const prevKey = process.env.OPENROUTER_API_KEY;
+    delete process.env.OPENROUTER_API_KEY;
+    try {
+      const customAgent = {
+        id: 'agent_slot_3',
+        name: 'Especialista Contábil',
+        role: 'Consultor Financeiro',
+        prompt: 'Atue analisando balancetes.',
+        brainProfile: 'equilibrado',
+        modelId: 'google/gemini-2.5-flash',
+      };
 
-    const response = await executeAgentChat({
-      agent: customAgent,
-      messages: [{ role: 'user', content: 'Quem é você?' }],
-    });
+      const response = await executeAgentChat({
+        skipLiveCatalogSync: true,
+        agent: customAgent,
+        messages: [{ role: 'user', content: 'Quem é você?' }],
+      });
 
-    assert.ok(response.text);
-    assert.ok(!response.text.includes('Condo'), 'Resposta fallback NÃO pode conter Condo');
-    assert.ok(response.text.includes('Especialista Contábil') || response.error);
+      assert.ok(response.text);
+      assert.ok(!response.text.includes('Condo'), 'Resposta fallback NÃO pode conter Condo');
+      assert.ok(response.text.includes('Especialista Contábil') || Boolean(response.error));
+    } finally {
+      if (prevKey !== undefined) process.env.OPENROUTER_API_KEY = prevKey;
+    }
   });
 
   test('12. Fallback de contingência mantém compatibilidade e integridade dos 5 slots', async () => {
@@ -339,9 +376,12 @@ describe('Triverus 5 Global Agents Architecture & Security Engine Tests', () => 
     assert.ok(result.text.includes('não possui um modelo de inteligência configurado'));
   });
 
-  test('14. Validação rejeita modelo não cadastrado no catálogo multiprovedor', async () => {
+  test('14. Validação rejeita modelo não cadastrado no catálogo ativo da OpenRouter e modelos legados', async () => {
     const checkInvalid = resolveModelInfo('modelo-alienigena-v10');
     assert.equal(checkInvalid.isValid, false);
+
+    const checkLegacy = resolveModelInfo('gpt-4o');
+    assert.equal(checkLegacy.isValid, false);
 
     await assert.rejects(
       async () => {
@@ -357,7 +397,7 @@ describe('Triverus 5 Global Agents Architecture & Security Engine Tests', () => 
           null
         );
       },
-      /Modelo "modelo-alienigena-v10" inválido ou não suportado pelo catálogo multiprovedor/
+      /Modelo "modelo-alienigena-v10" inválido ou não disponível no catálogo ativo da OpenRouter/
     );
   });
 
@@ -400,7 +440,7 @@ describe('Triverus 5 Global Agents Architecture & Security Engine Tests', () => 
             slotNumber: 1,
             name: 'Agente Teste DB Fail',
             role: 'Auditor Fiscal',
-            modelId: 'gemini-1.5-pro',
+            modelId: 'google/gemini-2.5-pro',
           },
           adminUserId,
           mockFailingSupabase
@@ -411,7 +451,6 @@ describe('Triverus 5 Global Agents Architecture & Security Engine Tests', () => 
   });
 
   test('16. Validação de integridade de atribuição: Auditoria exige categoryKey e Chat zera categoryKey', async () => {
-    // Tentativa de atribuir auditoria sem categoryKey deve falhar
     await assert.rejects(
       async () => {
         await saveGlobalAssignment(
@@ -427,7 +466,6 @@ describe('Triverus 5 Global Agents Architecture & Security Engine Tests', () => 
       /A categoria de documento \(categoryKey\) é obrigatória para atribuições de Auditoria/
     );
 
-    // Atribuir para chat zera categoryKey para null/undefined, respeitando chk_agent_assignments_target_category
     const chatAssign = await saveGlobalAssignment(
       {
         agentId: 'global_agent_1',
