@@ -288,19 +288,19 @@ test('TRIVERUS — Indexação e Busca Inteligente em Documentos (Etapa 3)', asy
     assert.equal(scannedRes.status, 'sem_camada_texto');
     assert.ok(scannedRes.message.includes('digitalizado'));
 
-    // 2. PDF Excedendo 30MB
-    const hugePdfBuffer = Buffer.alloc(31 * 1024 * 1024); // 31 MB
+    // 2. PDF Excedendo 100MB
+    const hugePdfBuffer = Buffer.alloc(101 * 1024 * 1024); // 101 MB
     const hugeRes = await indexDocument({
       condoId: condoIdA,
       documentId: 'doc_huge_888',
       driveFileId: 'drive_huge_888',
-      driveFileName: 'Documento_31MB.pdf',
+      driveFileName: 'Documento_101MB.pdf',
       category: 'auditoria_completa',
       pdfBuffer: hugePdfBuffer,
     });
 
     assert.equal(hugeRes.ok, false);
     assert.equal(hugeRes.status, 'tamanho_excedido');
-    assert.ok(hugeRes.message.includes('30 MB'));
+    assert.ok(hugeRes.message.includes('100 MB'));
   });
 });

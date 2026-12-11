@@ -1,3 +1,4 @@
+import { completePdfWithLocalOcr, extractSpreadsheet, isSpreadsheet, MAX_DOCUMENT_BYTES } from './auditoriaDocumentProcessor.js';
 import crypto from 'crypto';
 import { createRequire } from 'module';
 const require = createRequire(import.meta.url);
@@ -10,7 +11,7 @@ import { removeAccents } from './crmTools.js';
 const testModeIndex = new Map();
 const testModeStatus = new Map();
 
-const MAX_FILE_SIZE_BYTES = 30 * 1024 * 1024; // Limite operacional de 30 MB
+const MAX_FILE_SIZE_BYTES = MAX_DOCUMENT_BYTES; // Limite operacional de 100 MB
 
 const INDEX_CATEGORY_ALIAS_GROUPS = [
   ['convencao', 'convencao_condominio'],
@@ -80,7 +81,7 @@ function customPageRenderer(pageData) {
 /**
  * Extrai texto por página de um arquivo PDF.
  */
-export async function extractPdfTextByPages(pdfBuffer) {
+async function extractPdfTextNative(pdfBuffer) {
   try {
     if (!pdfBuffer || pdfBuffer.length === 0) {
       return {
@@ -229,6 +230,19 @@ export async function extractPdfTextByPages(pdfBuffer) {
   }
 }
 
+/** Processa PDF ou XLSX localmente, preservando referências de origem. */
+export async function extractPdfTextByPages(pdfBuffer, fileName = '') {
+  if (isSpreadsheet(fileName)) {
+    try {
+      return await extractSpreadsheet(pdfBuffer);
+    } catch (error) {
+      return { ok: false, pages: [], totalPages: 0, totalChars: 0, isScanned: false, readingQuality: 'baixa', error: `Falha na leitura da planilha: ${error.message}` };
+    }
+  }
+  const native = await extractPdfTextNative(pdfBuffer);
+  return completePdfWithLocalOcr(pdfBuffer, native);
+}
+
 /**
  * Fragmenta o texto das páginas em trechos pesquisáveis de tamanho controlado.
  */
@@ -300,7 +314,7 @@ export async function indexDocument(params) {
 
   if (pdfBuffer && pdfBuffer.length > MAX_FILE_SIZE_BYTES) {
     const sizeMb = (pdfBuffer.length / (1024 * 1024)).toFixed(1);
-    const msg = `O arquivo PDF possui ${sizeMb} MB, excedendo o limite operacional de 30 MB da Triverus. A análise não pode ser realizada de forma parcial para evitar interpretações incompletas.`;
+    const msg = `O arquivo PDF possui ${sizeMb} MB, excedendo o limite operacional de 100 MB da Triverus. A análise não pode ser realizada de forma parcial para evitar interpretações incompletas.`;
     try {
       await supabaseAdmin.from('auditoria_documentos_status').upsert({
         document_id: documentId,
@@ -425,13 +439,13 @@ export async function indexDocument(params) {
     });
   } catch (e) {}
 
-  const extraction = await extractPdfTextByPages(pdfBuffer);
+  const extraction = await extractPdfTextByPages(pdfBuffer, driveFileName);
   if (!extraction.ok || extraction.isScanned || extraction.readingQuality === 'sem_camada_texto') {
     const isNoText = extraction.readingQuality === 'sem_camada_texto' || extraction.isScanned;
     const finalStatus = isNoText ? 'sem_camada_texto' : 'erro_extracao';
     const msg = isNoText
-      ? `O documento PDF "${driveFileName}" é digitalizado (imagem) ou não possui camada de texto selecionável. É necessário OCR prévio para indexação e leitura textual.`
-      : (extraction.error || 'Erro ao extrair texto do documento PDF.');
+      ? `O documento PDF "${driveFileName}" é digitalizado (imagem) ou não possui camada de texto selecionável. A extração local não encontrou texto útil; confira a qualidade do original.`
+      : (extraction.error || 'Erro ao extrair texto do documento.');
 
     try {
       await supabaseAdmin.from('auditoria_documentos_status').upsert({
@@ -628,7 +642,7 @@ function indexDocumentTestMode(params) {
 
   if (pdfBuffer && pdfBuffer.length > MAX_FILE_SIZE_BYTES) {
     const sizeMb = (pdfBuffer.length / (1024 * 1024)).toFixed(1);
-    const msg = `O arquivo PDF possui ${sizeMb} MB, excedendo o limite operacional de 30 MB da Triverus. A análise não pode ser realizada de forma parcial para evitar interpretações incompletas.`;
+    const msg = `O arquivo PDF possui ${sizeMb} MB, excedendo o limite operacional de 100 MB da Triverus. A análise não pode ser realizada de forma parcial para evitar interpretações incompletas.`;
     testModeStatus.set(documentId, {
       document_id: documentId,
       condo_id: condoId,
@@ -660,13 +674,13 @@ function indexDocumentTestMode(params) {
     });
   }
 
-  return extractPdfTextByPages(pdfBuffer).then((extraction) => {
+  return extractPdfTextByPages(pdfBuffer, driveFileName).then((extraction) => {
     if (!extraction.ok || extraction.isScanned || extraction.readingQuality === 'sem_camada_texto') {
       const isNoText = extraction.readingQuality === 'sem_camada_texto' || extraction.isScanned;
       const finalStatus = isNoText ? 'sem_camada_texto' : 'erro_extracao';
       const msg = isNoText
-        ? `O documento PDF "${driveFileName}" é digitalizado (imagem) ou não possui camada de texto selecionável. É necessário OCR prévio para indexação e leitura textual.`
-        : (extraction.error || 'Erro ao extrair texto do documento PDF.');
+        ? `O documento PDF "${driveFileName}" é digitalizado (imagem) ou não possui camada de texto selecionável. A extração local não encontrou texto útil; confira a qualidade do original.`
+        : (extraction.error || 'Erro ao extrair texto do documento.');
 
       testModeStatus.set(documentId, {
         document_id: documentId,
@@ -861,7 +875,7 @@ export async function enqueueDocumentForIndexing(supabaseAdmin, doc, options = {
     }
 
     const driveFileChanged = String(existing.drive_file_id || '') !== String(doc.drive_file_id || '');
-    const shouldRequeue = Boolean(options.forceReindex || options.documentModified || driveFileChanged);
+    const shouldRequeue = Boolean(options.forceReindex || options.documentModified || driveFileChanged || ['sem_camada_texto', 'tamanho_excedido'].includes(existing.indexing_status));
 
     if (shouldRequeue) {
       const { error: updErr } = await supabaseAdmin
@@ -1210,7 +1224,7 @@ export function describeUnindexedStatusLabel(status) {
     case 'sem_camada_texto':
       return 'PDF digitalizado sem camada de texto extraível (requer OCR prévio)';
     case 'tamanho_excedido':
-      return 'excede o limite operacional de 30 MB';
+      return 'excede o limite operacional de 100 MB';
     case 'erro_extracao':
       return 'erro na extração/indexação textual';
     case 'nao_indexavel':

@@ -1666,7 +1666,7 @@ async function runSearchAuditoriaDocumentos(args: any, context: ToolContext) {
       indexing: 'Em processamento de indexação',
       indexed: 'Indexado e pronto para busca por trechos',
       sem_camada_texto: 'PDF sem camada de texto extraível (digitalizado/escaneado)',
-      tamanho_excedido: 'Tamanho acima do limite operacional de 30 MB',
+      tamanho_excedido: 'Tamanho acima do limite operacional de 100 MB',
       erro_extracao: 'Erro na extração ou download do PDF',
       nao_indexavel: 'Documento não indexável',
     };

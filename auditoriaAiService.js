@@ -1,3 +1,4 @@
+import { MAX_DOCUMENT_BYTES } from './auditoriaDocumentProcessor.js';
 import { extractPdfTextByPages } from './auditoriaIndexService.js';
 import {
   createOpenRouterChatCompletion,
@@ -14,7 +15,7 @@ import {
   ensureOpenRouterCatalogLoaded,
 } from './modelCatalogService.js';
 
-const MAX_SIZE_BYTES = 30 * 1024 * 1024;
+const MAX_SIZE_BYTES = MAX_DOCUMENT_BYTES;
 const MAX_PROMPT_TEXT_CHARS = 120_000;
 
 const AUDITORIA_CATEGORY_ALIAS_GROUPS = [
@@ -168,7 +169,7 @@ async function extractAuditoriaPdfText(params) {
     throw new AuditoriaAiError(
       400,
       'pdf_size_exceeded',
-      `O arquivo PDF excede o tamanho máximo suportado (${Math.round(pdfBuffer.length / (1024 * 1024))}MB > 30MB).`
+      `O arquivo PDF excede o tamanho máximo suportado (${Math.round(pdfBuffer.length / (1024 * 1024))}MB > 100MB).`
     );
   }
 
@@ -185,7 +186,7 @@ async function extractAuditoriaPdfText(params) {
     isScanned = totalChars < 20;
     readingQuality = isScanned ? 'sem_camada_texto' : totalChars > 500 ? 'alta' : totalChars > 150 ? 'media' : 'baixa';
   } else {
-    const extraction = await extractPdfTextByPages(pdfBuffer);
+    const extraction = await extractPdfTextByPages(pdfBuffer, fileName);
     if (!extraction.ok) {
       throw new AuditoriaAiError(
         422,
@@ -204,7 +205,7 @@ async function extractAuditoriaPdfText(params) {
     throw new AuditoriaAiError(
       422,
       'pdf_sem_camada_texto',
-      `O documento "${fileName}" é um PDF escaneado sem camada de texto selecionável (sem_camada_texto). Por política estrita de privacidade (ZDR sem plugins externos de OCR), envie uma versão pesquisável com camada de texto (OCR local) antes de analisar com IA.`
+      `O documento "${fileName}" é um PDF escaneado sem camada de texto selecionável (sem_camada_texto). Por política estrita de privacidade (ZDR sem plugins externos de OCR), a extração e o OCR local não localizaram conteúdo textual suficiente; solicite uma versão legível antes de analisar com IA.`
     );
   }
 
@@ -294,7 +295,7 @@ export async function analyzeAuditoriaDocument(params) {
       : '';
 
     const systemPrompt = `Você é o auditor assistente especializado em auditoria condominial da plataforma Triverus CRM.
-Sua missão é analisar com rigor factual absoluto, precisão técnica e imparcialidade o texto extraído localmente do documento PDF abaixo.
+Sua missão é analisar com rigor factual absoluto, precisão técnica e imparcialidade o texto extraído localmente do documento abaixo.
 ${agentIdentityNote}
 CATEGORIA ESPERADA DO VÍNCULO: "${category}".
 NOME DO CONDOMÍNIO NO CRM: "${condoName}".
@@ -367,7 +368,7 @@ Retorne EXCLUSIVAMENTE um objeto JSON válido, sem cercaduras markdown de códig
   }
 }`;
 
-    const userPrompt = `CONTEÚDO EXTRAÍDO DO DOCUMENTO "${fileName}" (${extracted.totalPages} página(s)):\n\n${extracted.formattedText}`;
+    const userPrompt = `CONTEÚDO EXTRAÍDO DO DOCUMENTO "${fileName}" (${extracted.totalPages} página(s)/aba(s)):\n\n${extracted.formattedText}`;
 
     const rawText = await callAuditoriaOpenRouterJson({
       modelId: resolved.modelId,
@@ -411,7 +412,7 @@ export async function executeMemoryExtraction(params) {
     const extracted = await extractAuditoriaPdfText({ pdfBuffer, fileName, _testPages });
 
     const systemPrompt = `Você é um assistente especialista em auditoria condominial da plataforma Triverus.
-Sua missão é analisar o texto extraído localmente do documento PDF "${fileName}" do condomínio "${condoName}" na categoria "${category}" e responder EXCLUSIVAMENTE e com rigor factual estrito à instrução fornecida sobre o campo "${memoryLabel}".
+Sua missão é analisar o texto extraído localmente do documento "${fileName}" do condomínio "${condoName}" na categoria "${category}" e responder EXCLUSIVAMENTE e com rigor factual estrito à instrução fornecida sobre o campo "${memoryLabel}".
 
 CAMPO / RÓTULO: "${memoryLabel}"
 INSTRUÇÃO DO USUÁRIO: "${instruction}"
@@ -433,7 +434,7 @@ Retorne EXCLUSIVAMENTE um JSON válido no formato:
   "notes": "Observação de auditoria complementar se relevante ou null"
 }`;
 
-    const userPrompt = `CONTEÚDO EXTRAÍDO DO DOCUMENTO "${fileName}" (${extracted.totalPages} página(s)):\n\n${extracted.formattedText}`;
+    const userPrompt = `CONTEÚDO EXTRAÍDO DO DOCUMENTO "${fileName}" (${extracted.totalPages} página(s)/aba(s)):\n\n${extracted.formattedText}`;
 
     const rawText = await callAuditoriaOpenRouterJson({
       modelId: resolved.modelId,
@@ -484,7 +485,7 @@ export async function executeBatchMemoryExtraction(params) {
     const extracted = await extractAuditoriaPdfText({ pdfBuffer, fileName, _testPages });
 
     const systemPrompt = `Você é um assistente especialista em auditoria condominial da plataforma Triverus.
-Sua missão é analisar o texto extraído localmente do documento PDF "${fileName}" do condomínio "${condoName}" na categoria "${category}" e responder EXCLUSIVAMENTE e com rigor factual estrito a CADA UMA das instruções fornecidas na lista de memórias abaixo.
+Sua missão é analisar o texto extraído localmente do documento "${fileName}" do condomínio "${condoName}" na categoria "${category}" e responder EXCLUSIVAMENTE e com rigor factual estrito a CADA UMA das instruções fornecidas na lista de memórias abaixo.
 
 LISTA DE MEMÓRIAS PARA EXTRAIR (Total: ${items.length}):
 ${JSON.stringify(
@@ -520,7 +521,7 @@ Retorne EXCLUSIVAMENTE um objeto JSON válido com a propriedade "results" conten
   ]
 }`;
 
-    const userPrompt = `CONTEÚDO EXTRAÍDO DO DOCUMENTO "${fileName}" (${extracted.totalPages} página(s)):\n\n${extracted.formattedText}`;
+    const userPrompt = `CONTEÚDO EXTRAÍDO DO DOCUMENTO "${fileName}" (${extracted.totalPages} página(s)/aba(s)):\n\n${extracted.formattedText}`;
 
     const rawText = await callAuditoriaOpenRouterJson({
       modelId: resolved.modelId,
