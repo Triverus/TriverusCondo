@@ -373,8 +373,8 @@ ${docsSummary}
     - "pending": documento efetivamente enfileirado em auditoria_documentos_status aguardando processamento do worker.
     - "indexing": documento em processamento ativo no worker.
     - "indexed": documento indexado no banco, pronto para busca via search_document_content e read_document_section.
-    - "erro_extracao" / "tamanho_excedido": falha técnica na extração/download ou arquivo acima de 30 MB.
-    - "sem_camada_texto": PDF digitalizado/imagem sem camada de texto extraível (sem OCR automático nesta etapa).
+    - "erro_extracao" / "tamanho_excedido": falha técnica na extração/download ou arquivo acima de 100 MB.
+    - "sem_camada_texto": PDF digitalizado/imagem sem camada de texto extraível (OCR local tentou reconhecer o conteúdo ou ainda não foi processado).
   * ESTRATÉGIA DE CONSULTA:
     - Quando busca_indexada estiver "disponivel" (status "indexed"), utilize search_document_content e read_document_section para localizar trechos e páginas exatas.
     - Quando o documento estiver em "sem_registro_indexacao", "pending" ou "erro_extracao", MAS leitura_direta_pdf estiver "disponivel", utilize proativamente read_auditoria_documento (informando driveFileId quando houver) para ler o PDF diretamente sob demanda e responder com evidências reais — informando também que o documento ainda não foi indexado no banco quando pertinente.

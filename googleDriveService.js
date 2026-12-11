@@ -1,3 +1,4 @@
+import { isSupportedAuditDocument, XLSX_MIME } from './auditoriaDocumentProcessor.js';
 import crypto from 'crypto';
 import path from 'path';
 import fs from 'fs';
@@ -554,7 +555,7 @@ export async function findCondoSubfolder(condoName) {
 }
 
 /**
- * Lista exclusivamente os arquivos PDF válidos contidos em uma pasta do Drive.
+ * Lista arquivos PDF e XLSX válidos contidos em uma pasta do Drive.
  */
 export async function listPdfFilesInFolder(folderId) {
   if (!folderId) {
@@ -564,42 +565,25 @@ export async function listPdfFilesInFolder(folderId) {
   const accessToken = await getDriveServiceAccountAccessToken();
 
   const query = `'${folderId}' in parents and trashed = false`;
-  const url = `${GOOGLE_DRIVE_API_BASE}/files?q=${encodeURIComponent(
-    query
-  )}&fields=files(id,name,mimeType,size,modifiedTime,createdTime)&orderBy=name&pageSize=100&supportsAllDrives=true&includeItemsFromAllDrives=true`;
-
-  const res = await fetch(url, {
-    method: 'GET',
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-    },
-  });
-
-  if (!res.ok) {
-    let errDetail = '';
-    try {
-      const errJson = await res.json();
-      errDetail = errJson.error?.message || JSON.stringify(errJson);
-    } catch {
-      errDetail = await res.text();
-    }
-    throw new Error(`Falha ao listar arquivos da pasta (${res.status}): ${errDetail}`);
-  }
-
-  const data = await res.json();
-  const rawFiles = data.files || [];
+  const rawFiles = [];
+  let pageToken = '';
+  do {
+    const url = `${GOOGLE_DRIVE_API_BASE}/files?q=${encodeURIComponent(query)}&fields=nextPageToken,files(id,name,mimeType,size,modifiedTime,createdTime)&orderBy=name&pageSize=100&supportsAllDrives=true&includeItemsFromAllDrives=true${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`;
+    const res = await fetch(url, { headers: { Authorization: `Bearer ${accessToken}` } });
+    if (!res.ok) throw new Error(`Falha ao listar arquivos da pasta (${res.status})`);
+    const data = await res.json();
+    rawFiles.push(...(data.files || []));
+    pageToken = data.nextPageToken || '';
+  } while (pageToken);
 
   const pdfFiles = rawFiles
     .filter((f) => {
-      const isPdfMime = f.mimeType === 'application/pdf';
-      const isPdfName = typeof f.name === 'string' && f.name.toLowerCase().endsWith('.pdf');
-      const isFolder = f.mimeType === 'application/vnd.google-apps.folder';
-      return (isPdfMime || isPdfName) && !isFolder;
+      return f.mimeType !== 'application/vnd.google-apps.folder' && isSupportedAuditDocument(f.name, f.mimeType);
     })
     .map((f) => ({
       id: f.id,
       name: f.name,
-      mimeType: f.mimeType || 'application/pdf',
+      mimeType: f.mimeType || (/\.xlsx$/i.test(f.name) ? XLSX_MIME : 'application/pdf'),
       size: f.size ? Number(f.size) : null,
       modifiedTime: f.modifiedTime || null,
       createdTime: f.createdTime || null,
@@ -929,7 +913,7 @@ export async function getFolderContentsAndBreadcrumb(condoName, targetFolderId) 
       rawSubfolders.map(async (sf) => {
         let count = 0;
         try {
-          const cQuery = `'${sf.id}' in parents and (mimeType = 'application/pdf' or name contains '.pdf') and trashed = false`;
+          const cQuery = `'${sf.id}' in parents and (mimeType = 'application/pdf' or name contains '.pdf' or mimeType = '${XLSX_MIME}' or name contains '.xlsx') and trashed = false`;
           const cUrl = `${GOOGLE_DRIVE_API_BASE}/files?q=${encodeURIComponent(cQuery)}&fields=files(id)&pageSize=100&supportsAllDrives=true&includeItemsFromAllDrives=true`;
           const cRes = await fetch(cUrl, {
             headers: { Authorization: `Bearer ${accessToken}` },

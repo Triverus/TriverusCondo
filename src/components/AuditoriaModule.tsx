@@ -819,7 +819,7 @@ export default function AuditoriaModule({
       setIsFolderModalOpen(false);
       setActiveRightTab('ia');
       const syncedCount = resData.imported_count ?? resData.syncedCount ?? resData.total_in_folder ?? 0;
-      setFeedbackMessage(`Pasta "${folderName}" vinculada com sucesso! ${syncedCount} PDFs sincronizados.`);
+      setFeedbackMessage(`Pasta "${folderName}" vinculada com sucesso! ${syncedCount} documentos sincronizados.`);
       setTimeout(() => setFeedbackMessage(null), 5000);
     } catch (err: any) {
       setLinkingFolderError(err.message || 'Erro ao vincular pasta');
@@ -854,7 +854,7 @@ export default function AuditoriaModule({
       await loadLinkedDocuments(currentCondoId);
       const newCount = resData.syncedCount || 0;
       const totalCount = resData.totalPdfsInFolder || 0;
-      setFeedbackMessage(`Sincronização concluída: ${newCount} novos PDFs vinculados (${totalCount} no total na pasta).`);
+      setFeedbackMessage(`Sincronização concluída: ${newCount} novos documentos vinculados (${totalCount} no total na pasta).`);
       setTimeout(() => setFeedbackMessage(null), 5000);
     } catch (err: any) {
       setFeedbackMessage(`Erro na sincronização: ${err.message}`);
@@ -1092,7 +1092,15 @@ export default function AuditoriaModule({
 
       const blob = await res.blob();
       const fileUrl = URL.createObjectURL(blob);
-      window.open(fileUrl, '_blank', 'noopener,noreferrer');
+      if (blob.type === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet') {
+        const download = document.createElement('a');
+        download.href = fileUrl;
+        download.download = 'planilha.xlsx';
+        download.click();
+        setTimeout(() => URL.revokeObjectURL(fileUrl), 1000);
+      } else {
+        window.open(fileUrl, '_blank', 'noopener,noreferrer');
+      }
     } catch (err: any) {
       setFeedbackMessage(err?.message || 'Erro ao abrir visualização do PDF.');
     } finally {
@@ -1367,7 +1375,7 @@ export default function AuditoriaModule({
       }
     } else {
       if (!memoryFormSourceDriveFileId) {
-        setFeedbackMessage('Selecione um documento PDF desta etapa.');
+        setFeedbackMessage('Selecione um documento desta etapa.');
         return;
       }
       if (!memoryFormInstruction.trim()) {
@@ -1981,7 +1989,7 @@ export default function AuditoriaModule({
                   <div className="space-y-4 animate-in fade-in duration-150">
                     <div>
                       <label className="block text-[11px] font-semibold text-slate-300 uppercase tracking-wider mb-1.5">
-                        Documento PDF de Origem (Nesta etapa) *
+                        Documento de Origem (Nesta etapa) *
                       </label>
                       {(() => {
                         const activePdfs = linkedDocuments[activeStageId] || [];
@@ -1992,7 +2000,7 @@ export default function AuditoriaModule({
                               onChange={(e) => setMemoryFormSourceDriveFileId(e.target.value)}
                               className="w-full px-3.5 py-2.5 rounded-xl bg-slate-900 border border-slate-700/80 text-white text-xs focus:outline-hidden focus:border-[#FF6600]"
                             >
-                              <option value="">Selecione um PDF desta etapa...</option>
+                              <option value="">Selecione um documento desta etapa...</option>
                               {activePdfs.map((pdf) => (
                                 <option key={pdf.drive_file_id} value={pdf.drive_file_id}>
                                   {pdf.drive_file_name}
@@ -2001,7 +2009,7 @@ export default function AuditoriaModule({
                             </select>
                             {activePdfs.length === 0 && (
                               <p className="text-[10px] text-amber-400/90">
-                                Nenhum PDF vinculado a esta etapa ainda. Vincule a pasta da etapa no Google Drive para selecionar o documento.
+                                Nenhum documento vinculado a esta etapa ainda. Vincule a pasta da etapa no Google Drive para selecionar o documento.
                               </p>
                             )}
                           </div>
@@ -2230,9 +2238,9 @@ export default function AuditoriaModule({
                         <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
                       </svg>
                     </div>
-                    <h4 className="text-sm font-bold text-white">Nenhum arquivo PDF encontrado</h4>
+                    <h4 className="text-sm font-bold text-white">Nenhum documento compatível encontrado</h4>
                     <p className="text-xs text-slate-400 max-w-sm mx-auto leading-relaxed">
-                      A pasta <strong className="text-slate-200">"{driveFolderName}"</strong> foi localizada no Google Drive, mas não contém nenhum documento PDF. Adicione o arquivo da Convenção nessa pasta e atualize.
+                      A pasta <strong className="text-slate-200">"{driveFolderName}"</strong> foi localizada no Google Drive, mas não contém nenhum documento PDF ou XLSX. Adicione o arquivo da Convenção nessa pasta e atualize.
                     </p>
                     <button
                       type="button"
@@ -2255,7 +2263,7 @@ export default function AuditoriaModule({
                         Selecione o arquivo na pasta "{driveFolderName}":
                       </span>
                       <span className="text-[11px] text-slate-500">
-                        {driveFiles.length} {driveFiles.length === 1 ? 'arquivo PDF' : 'arquivos PDF'}
+                        {driveFiles.length} {driveFiles.length === 1 ? 'arquivo' : 'arquivos'}
                       </span>
                     </div>
 
@@ -2300,7 +2308,7 @@ export default function AuditoriaModule({
                             </div>
 
                             <span className="px-2 py-0.5 rounded text-[9px] font-bold bg-slate-800 text-slate-400 border border-slate-700 shrink-0">
-                              PDF
+                              {/\.xlsx$/i.test(file.name) ? 'XLSX' : 'PDF'}
                             </span>
                           </div>
                         );
@@ -2407,7 +2415,7 @@ export default function AuditoriaModule({
                 </div>
                 <div className="text-xs font-semibold text-white flex items-center gap-2 truncate">
                   <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-red-500/20 text-red-400 border border-red-500/30 shrink-0">
-                    PDF
+                    {/\.xlsx$/i.test(docToUnlink.doc.drive_file_name) ? 'XLSX' : 'PDF'}
                   </span>
                   <span className="truncate" title={docToUnlink.doc.drive_file_name}>
                     {docToUnlink.doc.drive_file_name}
@@ -2898,7 +2906,7 @@ export default function AuditoriaModule({
                         Analisando documento com IA...
                       </h4>
                       <p className="text-xs text-slate-400 mt-1.5 leading-relaxed">
-                        Recuperando o PDF original do Google Drive central, realizando leitura multimodal de cláusulas, quóruns e estruturando o checklist de conformidade.
+                        Recuperando o documento do Google Drive e processando seu conteúdo para análise.
                       </p>
                     </div>
                     <div className="p-3 bg-slate-800/60 border border-slate-700/60 rounded-xl text-[11px] text-slate-400 text-left space-y-1">
@@ -3288,7 +3296,7 @@ export default function AuditoriaModule({
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                             <div className="p-3.5 rounded-xl bg-slate-800/70 border border-slate-700/70 space-y-1">
                               <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
-                                Qualidade da Leitura do PDF
+                                Qualidade da leitura do documento
                               </span>
                               <span className="text-xs font-semibold text-white capitalize block">
                                 {analysis.analysis_limitations.reading_quality}

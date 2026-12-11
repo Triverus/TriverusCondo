@@ -1,3 +1,4 @@
+import { MAX_DOCUMENT_BYTES } from './auditoriaDocumentProcessor.js';
 import { ToolRegistry } from './src/tools/registry.js';
 import { resolveUserAuth, removeAccents } from './crmTools.js';
 import { getDriveFileStream } from './googleDriveService.js';
@@ -390,7 +391,7 @@ export async function runReadAuditoriaDocumento(args, context) {
             reading_quality: 'sem_camada_texto',
             evidencias_encontradas: [],
             informacoes_nao_encontradas: [userQuery || 'Conteúdo textual completo do documento'],
-            resposta_sintetizada: `O documento "${driveFileName}" está registrado como PDF digitalizado sem camada de texto extraível (status: sem_camada_texto). Por restrição de privacidade e ausência de OCR automático nesta etapa, não é possível ler seu conteúdo textual diretamente.`,
+            resposta_sintetizada: `O documento "${driveFileName}" está registrado como PDF digitalizado sem camada de texto extraível (status: sem_camada_texto). O OCR local deve ser reprocessado pela sincronização da pasta; confira a página original se a leitura continuar incompleta.`,
             metodo_leitura: 'extracao_textual_openrouter',
             document_status_before_read: documentStatusBeforeRead,
             available_documents_count: availableDocsCount,
@@ -400,7 +401,7 @@ export async function runReadAuditoriaDocumento(args, context) {
           return {
             ok: false,
             error: 'pdf_too_large',
-            message: docStatus.last_error || `O documento "${driveFileName}" excede o limite operacional de 30 MB da Triverus.`,
+            message: docStatus.last_error || `O documento "${driveFileName}" excede o limite operacional de 100 MB da Triverus.`,
             document_status_before_read: documentStatusBeforeRead,
             available_documents_count: availableDocsCount,
           };
@@ -479,16 +480,16 @@ export async function runReadAuditoriaDocumento(args, context) {
       };
     }
 
-    const MAX_BYTES = 30 * 1024 * 1024;
+    const MAX_BYTES = MAX_DOCUMENT_BYTES;
     if (pdfBuffer.length > MAX_BYTES) {
       return {
         ok: false,
         error: 'pdf_too_large',
-        message: `O documento PDF excede o limite operacional da plataforma Triverus de 30MB para análise sob demanda (${Math.round(pdfBuffer.length / (1024 * 1024))}MB).`,
+        message: `O documento PDF excede o limite operacional da plataforma Triverus de 100MB para análise sob demanda (${Math.round(pdfBuffer.length / (1024 * 1024))}MB).`,
       };
     }
 
-    const extracted = await extractPdfTextByPages(pdfBuffer);
+    const extracted = await extractPdfTextByPages(pdfBuffer, driveFileName);
     pdfBuffer = null;
     if (!extracted.ok || extracted.isScanned || extracted.readingQuality === 'sem_camada_texto') {
       return {
@@ -501,12 +502,12 @@ export async function runReadAuditoriaDocumento(args, context) {
         reading_quality: 'sem_camada_texto',
         evidencias_encontradas: [],
         informacoes_nao_encontradas: [userQuery || 'Conteúdo textual completo do documento'],
-        resposta_sintetizada: `O documento "${driveFileName}" não possui camada de texto extraível (parece ser um PDF escaneado/imagem). Por restrição de privacidade da Triverus na OpenRouter (Zero Data Retention / sem coleta de dados), plugins externos de OCR/processamento de PDF não são acionados automaticamente. Recomenda-se reenviar o PDF com camada de texto ou indexar o documento após OCR local.`,
+        resposta_sintetizada: `O documento "${driveFileName}" não possui camada de texto extraível (parece ser um PDF escaneado/imagem). Não foi possível reconhecer conteúdo útil com a extração local. Solicite uma cópia legível e confira o arquivo original.`,
         metodo_leitura: 'extracao_textual_openrouter',
         document_status_before_read: documentStatusBeforeRead,
         available_documents_count: availableDocsCount,
         limites_processamento: {
-          max_mb: 30,
+          max_mb: 100,
           tipo: 'limite_operacional_triverus',
           limite_oficial_provedor: 'Extração textual local + OpenRouter (sem plugins externos de PDF)',
           modo: 'extracao_textual_local_zdr',
@@ -681,7 +682,7 @@ Retorne EXCLUSIVAMENTE um objeto JSON válido no seguinte formato:
       document_status_before_read: documentStatusBeforeRead,
       available_documents_count: availableDocsCount,
       limites_processamento: {
-        max_mb: 30,
+        max_mb: 100,
         tipo: 'limite_operacional_triverus',
         limite_oficial_provedor: 'Extração textual local + OpenRouter (sem plugins externos)',
         modo: 'leitura_sob_demanda_autorizada_zdr',

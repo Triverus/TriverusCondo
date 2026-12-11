@@ -1,3 +1,4 @@
+import { isSpreadsheet, XLSX_MIME } from './auditoriaDocumentProcessor.js';
 import express from 'express';
 import crypto from 'crypto';
 import path from 'path';
@@ -2817,7 +2818,7 @@ app.get('/api/auditoria/documents/file/:fileId/stream', requireAuditoriaAccess('
   let trueCondoId: string | null = null;
   const { data: docRecord } = await supabaseAdmin
     .from('auditoria_documentos')
-    .select('condo_id, drive_file_id')
+    .select('condo_id, drive_file_id, drive_file_name')
     .eq('drive_file_id', fileId)
     .limit(1)
     .maybeSingle();
@@ -2870,8 +2871,9 @@ app.get('/api/auditoria/documents/file/:fileId/stream', requireAuditoriaAccess('
 
   try {
     const driveRes = await getDriveFileStream(fileId);
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', 'inline; filename="documento.pdf"');
+    const spreadsheet = isSpreadsheet(docRecord?.drive_file_name);
+    res.setHeader('Content-Type', spreadsheet ? XLSX_MIME : 'application/pdf');
+    res.setHeader('Content-Disposition', spreadsheet ? 'attachment; filename="planilha.xlsx"' : 'inline; filename="documento.pdf"');
     // Converter web stream para buffer/stream do Node
     const arrayBuffer = await driveRes.arrayBuffer();
     res.send(Buffer.from(arrayBuffer));
