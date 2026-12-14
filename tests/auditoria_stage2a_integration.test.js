@@ -586,7 +586,7 @@ describe('TRIVERUS Etapa 2A — Integração Real dos Agentes à Auditoria (Cen�
       const message = n === 1 ? {
         content: null,
         tool_calls: [{ id: 'lookup', type: 'function', function: { name: 'search_document_content', arguments: '{"query":"temporada"}' } }],
-      } : { content: n === 2 ? 'Prazo de 90 dias (p. 14).' : 'Prazo de 90 dias (p. 14) e multa (p. 15).' };
+      } : { content: n === 2 ? 'Prazo de 90 dias (p. 14).' : 'Prazo de 90 dias [[E1]] e multa [[E2]].' };
       return { choices: [{ message }], model: 'google/gemini-2.5-flash' };
     };
     const res = await fetch(baseUrl + '/api/condo/chat', {
@@ -637,7 +637,7 @@ describe('TRIVERUS Etapa 2A — Integração Real dos Agentes à Auditoria (Cen�
           {
             message: {
               content:
-                'Segundo o documento Convencao_Solar_2025.pdf (Página 14), a Cláusula 18 proíbe locação por temporada inferior a 90 dias.',
+                'Conforme [[E1]], é proibida a locação por temporada inferior a 90 dias.',
             },
           },
         ],

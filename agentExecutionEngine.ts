@@ -1,3 +1,4 @@
+import { createCitationRegistry, citationRules } from './auditoriaCitations.js';
 import { investigationRules, reviewCue } from './auditoriaEvidence.js';
 import type { AgentSlotData, BrainProfile } from './src/types/agentBuilder.ts';
 import { ToolRegistry, type ToolContext } from './src/tools/registry.ts';
@@ -591,12 +592,14 @@ export async function executeAgentChat(options: ExecutionOptions): Promise<Execu
 
   const capability = modelInfo.capability;
 
+  const citations = isVerifiedAuditoriaScope ? createCitationRegistry() : null;
+  let requestedSources = false;
   const auditoriaPromptExtension = agentCapabilities.auditoria
     ? `\n\nDIRETRIZ DE AUDITORIA DOCUMENTAL VIA OPENROUTER:\n- Priorize ferramentas de busca indexada (search_document_content, read_document_section, search_auditoria_documentos, search_auditoria_memorias, read_auditoria_documento) preservando citações exatas de arquivo, página e trechos originais.\n- Nunca tente habilitar ou invocar plugins externos de OCR/PDF na OpenRouter.`
     : '';
 
   const conversationMessages: OpenRouterChatMessage[] = [
-    { role: 'system', content: `${systemPrompt}${auditoriaPromptExtension}` },
+    { role: 'system', content: `${systemPrompt}${auditoriaPromptExtension}${citations ? citationRules : ''}` },
     ...messages.map((m) => ({
       role: (m.role === 'assistant' ? 'assistant' : m.role === 'system' ? 'system' : 'user') as
         | 'assistant'
@@ -765,7 +768,7 @@ export async function executeAgentChat(options: ExecutionOptions): Promise<Execu
             role: 'tool',
             tool_call_id: String((call as any).id || `call_${iterationCount}`),
             name: fnName,
-            content: JSON.stringify(toolResult),
+            content: JSON.stringify(citations ? citations.attach(fnName, toolResult) : toolResult),
           });
         }
       } else if (toolCalls.length > 0 && !toolsPayload) {
@@ -790,8 +793,17 @@ export async function executeAgentChat(options: ExecutionOptions): Promise<Execu
         finalContent = orRes.content || null;
         break;
       } else {
-        if (isVerifiedAuditoriaScope && !reviewed && iterationCount < MAX_ITERATIONS && orRes.content) {
-          const cue = reviewCue(lastUserMsg, orRes.content, collectedToolResults);
+        if (citations && !reviewed && iterationCount < MAX_ITERATIONS && orRes.content) {
+          const citationIssue = !citations.check(orRes.content).ok;
+          if (!requestedSources && !citations.hasSources() && toolsPayload && iterationCount === 1 &&
+              (citationIssue || /regimento|convenção|documento|audite|fundamente|regras|reserva|contrato|extrato/i.test(lastUserMsg))) {
+            requestedSources = true;
+            conversationMessages.push({ role: 'user', content: 'Consulte a fonte desta etapa com search_document_content antes de responder. Não reutilize citações do histórico.' });
+            continue;
+          }
+          const cue = [reviewCue(lastUserMsg, orRes.content, collectedToolResults),
+            citationIssue ? 'Corrija as citações. Use somente os marcadores exatos das fontes desta consulta, sem indicar manualmente arquivo, página ou número de item. Se não houver suporte, informe a pendência.' : ''
+          ].filter(Boolean).join(' ');
           if (cue) {
             reviewed = true;
             conversationMessages.push({ role: 'assistant', content: orRes.content }, { role: 'user', content: cue });
@@ -843,6 +855,11 @@ export async function executeAgentChat(options: ExecutionOptions): Promise<Execu
       finalContent = synthRes.content || null;
     }
 
+    if (citations && finalContent?.trim()) {
+      finalContent = requestedSources && !citations.hasSources() && !/pendente|processamento|não (?:foi possível|encontrei|localizei|consegui)|indisponível|aguarde/i.test(finalContent)
+        ? '⚠️ Não consegui recuperar evidências para confirmar a resposta. Verifique se o documento desta etapa já foi processado.'
+        : citations.check(finalContent).text;
+    }
     const ok = Boolean(finalContent && finalContent.trim());
     const responseText = ok
       ? finalContent!.trim()

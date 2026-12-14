@@ -1,3 +1,4 @@
+import { verifiedExcerpts } from './auditoriaCitations.js';
 import { investigationRules } from './auditoriaEvidence.js';
 import { MAX_DOCUMENT_BYTES, readPublishedDocument } from './auditoriaDocumentProcessor.js';
 import { ToolRegistry } from './src/tools/registry.js';
@@ -668,15 +669,10 @@ Retorne EXCLUSIVAMENTE um objeto JSON válido no seguinte formato:
       };
     }
 
-    const evidencias = parsedResult?.evidencias_encontradas || [
-      {
-        topic: userQuery || 'Leitura de Documento',
-        page_reference: 'Pág. 1',
-        quoted_excerpt: null,
-        summary: `Documento "${driveFileName}" lido e processado com sucesso.`,
-        type: 'explicit_fact',
-      },
-    ];
+    const evidencias = verifiedExcerpts(parsedResult?.evidencias_encontradas, extracted.pages);
+    if (context?.scopedCondoId && !evidencias.length) {
+      return { ok: false, error: 'no_verified_excerpt', message: 'Nenhuma citação literal pôde ser confirmada. Consulte o índice ou solicite o trecho original antes de concluir.' };
+    }
 
     let respostaSintetizada =
       parsedResult?.resposta_sintetizada ||

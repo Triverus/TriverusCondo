@@ -15,21 +15,22 @@ import {
  * - Página 3: Fato exclusivo (Artigo 47: quórum de 2/3 para eleição de síndico)
  */
 export function buildControlledPdf() {
+  // Tm sets absolute coordinates. Repeated Td translations placed the test evidence outside the page.
   const page1 =
     'BT /F1 16 Tf 50 750 Td (CONVENCAO RESIDENCIAL SOLARIS - PAGINA 1) Tj ' +
-    '/F1 12 Tf 50 710 Td (Regras gerais de convivencia e administracao do condominio Solaris.) Tj ' +
-    '50 690 Td (Destinacao exclusivamente residencial dos apartamentos.) Tj ET';
+    '/F1 10 Tf 1 0 0 1 50 710 Tm (Regras gerais de convivencia e administracao do condominio Solaris.) Tj ' +
+    '1 0 0 1 50 690 Tm (Destinacao exclusivamente residencial dos apartamentos.) Tj ET';
 
   const page2 =
     'BT /F1 16 Tf 50 750 Td (TABELA DE VALORES E TAXAS CONDOMINIAIS - PAGINA 2) Tj ' +
-    '/F1 11 Tf 50 710 Td (Unidade: Bloco A - 101 | Taxa Ordinaria: R$ 650,00 | Fundo Reserva: R$ 65,00 | Total: R$ 715,00) Tj ' +
-    '50 690 Td (Unidade: Bloco A - 102 | Taxa Ordinaria: R$ 650,00 | Fundo Reserva: R$ 65,00 | Total: R$ 715,00) Tj ' +
-    '50 670 Td (Unidade: Bloco B - 201 | Taxa Ordinaria: R$ 920,00 | Fundo Reserva: R$ 92,00 | Total: R$ 1.012,00) Tj ET';
+    '/F1 9 Tf 1 0 0 1 50 710 Tm (Unidade: Bloco A - 101 | Taxa Ordinaria: R$ 650,00 | Fundo Reserva: R$ 65,00 | Total: R$ 715,00) Tj ' +
+    '1 0 0 1 50 690 Tm (Unidade: Bloco A - 102 | Taxa Ordinaria: R$ 650,00 | Fundo Reserva: R$ 65,00 | Total: R$ 715,00) Tj ' +
+    '1 0 0 1 50 670 Tm (Unidade: Bloco B - 201 | Taxa Ordinaria: R$ 920,00 | Fundo Reserva: R$ 92,00 | Total: R$ 1.012,00) Tj ET';
 
   const page3 =
     'BT /F1 16 Tf 50 750 Td (CLAUSULAS ESPECIFICAS E QUORUM DE ELEICAO - PAGINA 3) Tj ' +
-    '/F1 12 Tf 50 710 Td (Artigo 47: O quorum para eleicao de sindico e de 2/3 dos condominos presentes na 1a convocacao.) Tj ' +
-    '50 690 Td (Na segunda convocacao, elege-se por maioria simples, com mandato de 2 anos e maximo de 3 reeleicoes.) Tj ET';
+    '/F1 10 Tf 1 0 0 1 50 710 Tm (Artigo 47: O quorum para eleicao de sindico e de 2/3 dos condominos presentes na 1a convocacao.) Tj ' +
+    '1 0 0 1 50 690 Tm (Na segunda convocacao, elege-se por maioria simples, com mandato de 2 anos e maximo de 3 reeleicoes.) Tj ET';
 
   const objects = [
     '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj',

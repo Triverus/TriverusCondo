@@ -1,3 +1,4 @@
+import AuditoriaComparison from './AuditoriaComparison.tsx';
 import React, { useRef, useEffect } from 'react';
 import type { Lead } from '../lib/crmStore.tsx';
 import {
@@ -169,6 +170,7 @@ export default function AuditoriaPopup({
   const stageMessages = chatMessagesByStage[activeStageId] || [];
   const hasDocsInStage = activeStageDocs.length > 0;
 
+  const [comparing, setComparing] = React.useState(false);
   const plusMenuRef = useRef<HTMLDivElement>(null);
 
   // Status visual da etapa (Pendente, Com documento, Pasta vinculada vazia, Não verificada)
@@ -195,6 +197,12 @@ export default function AuditoriaPopup({
           : 'w-full max-w-[1440px] h-[92vh] max-h-[920px] rounded-3xl'
       }`}
     >
+      {comparing && isAdmin && assignedAgent?.modelId && (
+        <AuditoriaComparison key={[selectedCondo.id, activeStageId, assignedAgent.id].join('/')}
+          condoId={selectedCondo.id} category={activeStageId} agent={assignedAgent}
+          initialQuestion={chatInput.trim() || [...stageMessages].reverse().find(m=>m.role === 'user')?.content || ''}
+          onClose={()=>setComparing(false)} />
+      )}
       {/* ===================================================================
           COLUNA ESQUERDA: ETAPAS CANÔNICAS (Aprox. 40% da largura no desktop)
           =================================================================== */}
@@ -555,6 +563,12 @@ export default function AuditoriaPopup({
                       ref={plusMenuRef}
                       className="absolute bottom-14 left-0 w-56 bg-[#242428] border border-[#303034] rounded-2xl shadow-2xl py-1.5 z-30 animate-in fade-in zoom-in-95 duration-100"
                     >
+                      {isAdmin && assignedAgent?.modelId && hasDocsInStage && (
+                        <button type="button" onClick={()=>{onTogglePlusMenu();setComparing(true)}}
+                          className="w-full rounded-xl px-3.5 py-2.5 text-left text-xs font-semibold text-orange-400 hover:bg-[#303034]">
+                          Comparar modelos
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => {
