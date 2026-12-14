@@ -1,4 +1,5 @@
 import { isSpreadsheet, XLSX_MIME } from './auditoriaDocumentProcessor.js';
+import { auditoriaWorker } from './auditoriaWorkerService.ts';
 import express from 'express';
 import crypto from 'crypto';
 import path from 'path';
@@ -300,9 +301,8 @@ app.post('/api/internal/auditoria-worker-tick', async (req, res) => {
   }
 
   try {
-    const { auditoriaWorker } = await import('./auditoriaWorkerService.ts');
     const batchSize = Math.min(Math.max(Number(req.query.batchSize || req.body?.batchSize || 5), 1), 20);
-    const processed = await auditoriaWorker.processPendingBatch(adminClient, batchSize);
+    const processed = await auditoriaWorker.processPendingBatch(adminClient, batchSize, { reconcile: true });
 
     return res.json({
       ok: true,
@@ -5711,6 +5711,11 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Triverus Server running on port ${PORT}`);
+    // O OCR e a indexação são executados fora das requisições do chat.
+    const indexingClient = getAdminSupabaseClient();
+    if (indexingClient && process.env.TRIVERUS_DISABLE_AUDITORIA_WORKER !== '1') {
+      auditoriaWorker.start(indexingClient, { intervalMs: 15000, batchSize: 1, reconcileBeforeBatch: true });
+    }
     if (!isProduction && isOpenRouterConfigured()) {
       void warmOpenRouterCatalogOnBoot();
     }

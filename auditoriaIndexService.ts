@@ -659,12 +659,10 @@ export async function indexDocument(params: {
   }
 
   const newChunks: any[] = [];
-  const pagesWithChunksSet = new Set<number>();
 
   for (let i = 0; i < pageChunks.length; i++) {
     const item = pageChunks[i];
     const cleanContent = removeAccents(item.content).toLowerCase();
-    pagesWithChunksSet.add(item.pageNumber);
 
     newChunks.push({
       condo_id: condoId,
@@ -686,7 +684,7 @@ export async function indexDocument(params: {
     });
   }
 
-  const expectedPagesForPublish = Math.max(1, pagesWithChunksSet.size);
+  const expectedPagesForPublish = extraction.totalPages;
 
   try {
     // Limpeza preventiva de eventuais sobras incompletas da mesma nextVersion antes de inserir

@@ -380,6 +380,15 @@ export async function runReadAuditoriaDocumento(args, context) {
         documentStatusBeforeRead = docStatus.indexing_status;
       }
       if (!context?._testPdfBuffer) {
+        if (docStatus?.indexing_status === 'pending' || docStatus?.indexing_status === 'indexing') {
+          return {
+            ok: false,
+            error: 'document_indexing_in_progress',
+            message: `O documento \"${driveFileName}\" está na fila de processamento local. Aguarde a conclusão da indexação para consultar o conteúdo com evidências.`,
+            document_status_before_read: documentStatusBeforeRead,
+            available_documents_count: availableDocsCount,
+          };
+        }
         if (docStatus?.indexing_status === 'sem_camada_texto') {
           return {
             ok: true,

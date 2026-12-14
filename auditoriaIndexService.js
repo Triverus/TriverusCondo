@@ -519,12 +519,10 @@ export async function indexDocument(params) {
   }
 
   const newChunks = [];
-  const pagesWithChunksSet = new Set();
 
   for (let i = 0; i < pageChunks.length; i++) {
     const item = pageChunks[i];
     const cleanContent = removeAccents(item.content).toLowerCase();
-    pagesWithChunksSet.add(item.pageNumber);
 
     newChunks.push({
       condo_id: condoId,
@@ -546,7 +544,7 @@ export async function indexDocument(params) {
     });
   }
 
-  const expectedPagesForPublish = Math.max(1, pagesWithChunksSet.size);
+  const expectedPagesForPublish = extraction.totalPages;
 
   try {
     await supabaseAdmin
