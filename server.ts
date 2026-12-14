@@ -273,7 +273,7 @@ function sanitizeActionLink(actionLink: string | null | undefined, targetBaseUrl
 }
 
 app.get('/api/health', (req, res) => {
-  res.json({ status: 'ok', time: new Date().toISOString() });
+  res.json({ status: 'ok', time: new Date().toISOString(), auditEvidenceVersion: 2 });
 });
 
 // Endpoint seguro para acionamento pontual via Cron externo (Hostinger / VPS)
@@ -5426,7 +5426,7 @@ async function handleAgentChat(req: express.Request, res: express.Response) {
           drive_file_id: d.drive_file_id,
           drive_file_name: d.drive_file_name,
           category: d.category,
-          indexing_status: st?.indexing_status || 'pending',
+          indexing_status: st?.indexing_status || 'sem_registro_indexacao',
           total_pages: st?.total_pages ?? null,
           total_chunks: st?.total_chunks ?? null,
           last_error: st?.last_error ?? null,

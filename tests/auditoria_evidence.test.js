@@ -1,0 +1,39 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { evidenceWindow, reviewCue, loadScopedChunks, searchTerms } from '../auditoriaEvidence.js';
+
+const hit = (id, n) => ({ documento_id: id, pagina: n, nome_arquivo: id + '.pdf' });
+const row = (id, n, content) => ({ document_id: id, page_number: n, chunk_index: 0, content });
+
+test('Regimento inclui continuação e exceções mesmo sem repetir o termo', () => {
+  const rows = [row('r',7,'Salão de festas. Exige adimplente.'),row('r',8,'Entrega das chaves.'),
+    row('r',9,'Limite de 50 convidados.'),row('outro',9,'Não incluir')];
+  const result = evidenceWindow(rows,[hit('r',7)],0,10);
+  assert.deepEqual(result.paginas_contexto.map(p=>p.pagina),[7,8,9]);
+  assert.match(reviewCue('Quais as regras?', 'Festas permitidas.', [result]), /inadimplência/);
+  assert.match(reviewCue('Quais as regras?', 'Festas permitidas.', [result]), /convidados/);
+  assert.equal(reviewCue('Resuma as regras', 'Festas permitidas.', [result]), '');
+  assert.equal(reviewCue('Qual o horário?', '10h', [result]), '');
+  assert.deepEqual(searchTerms('Quais são as regras do salão de festas?'), ['regras','salao','festas']);
+});
+
+test('Busca contempla outros arquivos, pagina e sinaliza cobertura parcial', () => {
+  const rows = [row('a',1,'Ata'),row('a',4,'x'.repeat(23000)),row('b',1,'Retificação')];
+  const matches = [hit('a',1),hit('a',4),hit('b',1)];
+  const result = evidenceWindow(rows,matches,0,2);
+  assert.deepEqual(result.paginas_contexto.map(p=>p.arquivo),['a.pdf','b.pdf']);
+  assert.equal(result.proximo_offset,2);
+  assert.equal(result.contexto_parcial,true);
+  assert.deepEqual(evidenceWindow(rows,matches,2,2).results,[hit('b',1)]);
+});
+
+test('Busca contextual exclui outras versões, arquivos pendentes e outros condomínios', async () => {
+  const st = {condo_id:'c',category:'atas',document_id:'d',drive_file_id:'f',indexing_status:'indexed',active_version:2};
+  const chunk = {...st,indexing_version:2};
+  const db = {from(table) {
+    return { eq(){return this},in(){return this},select(){return this},order(){return this},
+      data: table.endsWith('_status') ? [st,{...st,document_id:'p',indexing_status:'pending'}] :
+        [chunk,{...chunk,indexing_version:1},{...chunk,condo_id:'z'},{...chunk,document_id:'p'}] };
+  }};
+  assert.deepEqual((await loadScopedChunks(db,'c',['atas'],'',null,null)).data,[chunk]);
+});

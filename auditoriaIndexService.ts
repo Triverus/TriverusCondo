@@ -1,3 +1,4 @@
+import { evidenceWindow, loadScopedChunks, searchTerms } from './auditoriaEvidence.js';
 import { completePdfWithLocalOcr, extractSpreadsheet, isSpreadsheet, MAX_DOCUMENT_BYTES } from './auditoriaDocumentProcessor.js';
 import crypto from 'crypto';
 import { createRequire } from 'module';
@@ -1523,7 +1524,7 @@ export async function searchDocumentContent(
   }
 
   const normQuery = removeAccents(query).toLowerCase();
-  const queryTerms = normQuery.split(/\s+/).filter((t) => t.length > 1);
+  const queryTerms = searchTerms(normQuery);
 
   const scopedCondoId = (userAuth.scopedCondoId || '').trim();
   const scopedCategory = (userAuth.scopedCategory || '').trim();
@@ -1603,7 +1604,11 @@ export async function searchDocumentContent(
     if (pageMin !== null) qBuilder = qBuilder.gte('page_number', pageMin);
     if (pageMax !== null) qBuilder = qBuilder.lte('page_number', pageMax);
 
-    const { data, error } = await qBuilder;
+    const scoped = scopedCondoId && scopedCategory && targetCondoId;
+    const loaded = scoped
+      ? await loadScopedChunks(supabaseAdmin, targetCondoId, [...getCategoryAliases(effectiveCategory)], docFilter, pageMin, pageMax)
+      : await qBuilder;
+    const { data, error } = loaded;
 
     if (error) {
       if (error.code === '42P01' || error.message?.includes('does not exist')) {
@@ -1668,6 +1673,10 @@ export async function searchDocumentContent(
       docFilter,
     });
 
+    if (loaded.limited && !matchedResults.length) {
+      return { ok: false, error: 'partial_search', message: 'Busca parcial. Refine por arquivo ou intervalo de páginas antes de concluir que a informação está ausente.' };
+    }
+
     const indexedDocCount = Math.max(
       statusInfo.indexedCount,
       new Set(candidates.map((c) => c.document_id)).size
@@ -1729,7 +1738,8 @@ export async function searchDocumentContent(
       ok: true,
       query,
       total: matchedResults.length,
-      results: matchedResults.slice(0, limit),
+      ...(scoped ? evidenceWindow(candidates, matchedResults, params.offset, limit, loaded.limited)
+        : { results: matchedResults.slice(0, limit) }),
       index_state: statusInfo.unindexedDocuments.length > 0 ? 'partial_index_matched' : 'indexed_matched',
       linked_documents_count: linkedDocCount,
       indexed_documents_count: indexedDocCount,
@@ -1760,7 +1770,7 @@ function searchDocumentContentTestMode(params: any, userAuth: any): SearchDocume
 
   const query = (params.query || '').trim();
   const normQuery = removeAccents(query).toLowerCase();
-  const queryTerms = normQuery.split(/\s+/).filter((t: string) => t.length > 1);
+  const queryTerms = searchTerms(normQuery);
 
   const scopedCondoId = (userAuth.scopedCondoId || '').trim();
   const scopedCategory = (userAuth.scopedCategory || '').trim();
@@ -1972,7 +1982,11 @@ export async function readDocumentSection(
     if (targetCondoId) qBuilder = qBuilder.eq('condo_id', targetCondoId);
     qBuilder = qBuilder.eq('page_number', pageNum);
 
-    const { data, error } = await qBuilder;
+    const scoped = scopedCondoId && scopedCategory && targetCondoId;
+    const loaded = scoped
+      ? await loadScopedChunks(supabaseAdmin, targetCondoId, [...getCategoryAliases(effectiveCategory)], docRef, pageNum, pageNum)
+      : await qBuilder;
+    const { data, error } = loaded;
 
     if (error) {
       if (error.code === '42P01' || error.message?.includes('does not exist')) {
@@ -2036,6 +2050,9 @@ export async function readDocumentSection(
       };
     }
 
+    if (loaded.limited || new Set(pageChunks.map(c => c.document_id)).size > 1) {
+      return { ok: false, error: 'ambiguous_document', message: 'Informe o documentId de um único arquivo para ler a página sem misturar fontes.' };
+    }
     const first = pageChunks[0];
     const combinedText = pageChunks.map((c) => c.content).join('\n\n');
 

@@ -1,3 +1,4 @@
+import { investigationRules, reviewCue } from './auditoriaEvidence.js';
 import type { AgentSlotData, BrainProfile } from './src/types/agentBuilder.ts';
 import { ToolRegistry, type ToolContext } from './src/tools/registry.ts';
 import {
@@ -377,17 +378,19 @@ ${docsSummary}
     - "sem_camada_texto": PDF digitalizado/imagem sem camada de texto extraível (OCR local tentou reconhecer o conteúdo ou ainda não foi processado).
   * ESTRATÉGIA DE CONSULTA:
     - Quando busca_indexada estiver "disponivel" (status "indexed"), utilize search_document_content e read_document_section para localizar trechos e páginas exatas.
-    - Quando o documento estiver em "sem_registro_indexacao", "pending" ou "erro_extracao", MAS leitura_direta_pdf estiver "disponivel", utilize proativamente read_auditoria_documento (informando driveFileId quando houver) para ler o PDF diretamente sob demanda e responder com evidências reais — informando também que o documento ainda não foi indexado no banco quando pertinente.
+    - Quando o documento estiver em "sem_registro_indexacao" ou "erro_extracao", MAS leitura_direta_pdf estiver "disponivel", utilize proativamente read_auditoria_documento (informando driveFileId quando houver) para ler o PDF diretamente sob demanda e responder com evidências reais — informando também que o documento ainda não foi indexado no banco quando pertinente.
     - Se a leitura direta ou busca retornar ausência de dados ou "sem_camada_texto", informe exatamente essa limitação técnica ou ausência ao usuário — NUNCA invente cláusulas, datas, valores ou trechos.`;
   }
 
   const auditoriaSection = hasAuditoria
     ? `
 REGRAS DE AUDITORIA DOCUMENTAL (CAPACIDADE AUDITORIA ATIVA):
+${investigationRules}
+- Se contexto_parcial ou busca_limitada, refine por documento e página ou use proximo_offset. Nunca anuncie revisão integral só por ter encontrado trechos. Se a fonte estiver pendente, explique o que falta sem repetir a leitura.
 - Utilize exclusivamente as ferramentas autorizadas de auditoria (search_document_content, read_document_section, search_auditoria_documentos, search_auditoria_memorias, read_auditoria_documento) para consultar documentos, índices e memórias registradas.
 - Preserve citações exatas de nome do arquivo, página e trechos originais, sem inventar cláusulas ou números.
 - Nunca afirme que um documento sem registro de status está "pending" no banco; relate fielmente o status retornado ("sem_registro_indexacao", "pending", "indexing", "indexed", "erro_extracao", "tamanho_excedido" ou "sem_camada_texto").
-- Quando os documentos ainda não estiverem indexados, mas houver acesso ao arquivo vinculado no Drive, utilize read_auditoria_documento para leitura direta sob demanda quando aplicável; se estiverem sem camada de texto, excederem o limite ou a informação não constar no documento, informe essa limitação de forma explícita e honesta.${auditoriaContextBlock}`
+- Quando o documento estiver sem registro de indexação e houver acesso ao arquivo vinculado no Drive, utilize read_auditoria_documento para leitura direta sob demanda quando aplicável; se estiverem sem camada de texto, excederem o limite ou a informação não constar no documento, informe essa limitação de forma explícita e honesta.${auditoriaContextBlock}`
     : `
 RESTRIÇÃO DE AUDITORIA (CAPACIDADE DESATIVADA):
 - A capacidade de Auditoria Documental está DESATIVADA para este agente.
@@ -617,6 +620,8 @@ export async function executeAgentChat(options: ExecutionOptions): Promise<Execu
 
   let iterationCount = 0;
   const MAX_ITERATIONS = 5;
+  let reviewed = false;
+  const lastUserMsg = messages.filter((m) => m.role === 'user').pop()?.content || '';
   let finalContent: string | null = null;
   let finalResponseMeta: Awaited<ReturnType<typeof createOpenRouterChatCompletion>> | null = null;
   let aggregatedUsage: OpenRouterUsageInfo | null = null;
@@ -644,7 +649,7 @@ export async function executeAgentChat(options: ExecutionOptions): Promise<Execu
         messages: [...conversationMessages],
         max_tokens: brainParams.maxOutputTokens,
         temperature: temperatureToSend,
-        tools: toolsPayload,
+        tools: reviewed ? undefined : toolsPayload,
         user: activeToolContext.userId,
         privacy: privacyContext,
       });
@@ -785,6 +790,14 @@ export async function executeAgentChat(options: ExecutionOptions): Promise<Execu
         finalContent = orRes.content || null;
         break;
       } else {
+        if (isVerifiedAuditoriaScope && !reviewed && iterationCount < MAX_ITERATIONS && orRes.content) {
+          const cue = reviewCue(lastUserMsg, orRes.content, collectedToolResults);
+          if (cue) {
+            reviewed = true;
+            conversationMessages.push({ role: 'assistant', content: orRes.content }, { role: 'user', content: cue });
+            continue;
+          }
+        }
         finalContent = orRes.content || null;
         break;
       }
@@ -835,7 +848,6 @@ export async function executeAgentChat(options: ExecutionOptions): Promise<Execu
       ? finalContent!.trim()
       : `⚠️ Não foi possível sintetizar a resposta com os dados consultados. Por favor, tente novamente.`;
 
-    const lastUserMsg = messages.filter((m) => m.role === 'user').pop()?.content || '';
     const structuredResults = extractStructuredResults(collectedToolResults, lastUserMsg);
 
     const modelUsed = finalResponseMeta?.modelUsed || modelInfo.canonicalModel;

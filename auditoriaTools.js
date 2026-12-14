@@ -1,3 +1,4 @@
+import { investigationRules } from './auditoriaEvidence.js';
 import { MAX_DOCUMENT_BYTES, readPublishedDocument } from './auditoriaDocumentProcessor.js';
 import { ToolRegistry } from './src/tools/registry.js';
 import { resolveUserAuth, removeAccents } from './crmTools.js';
@@ -586,6 +587,8 @@ COBERTURA DA LEITURA DIRETA: ${charsAnalyzed} de ${totalCharsExtracted} caracter
 PERGUNTA / TÓPICO SOLICITADO: "${userQuery || 'Analise as principais regras, quóruns, cláusulas e obrigações do documento.'}"
 
 DIRETRIZES DE RESPOSTA OBRIGATÓRIAS:
+${investigationRules}
+Nesta leitura individual, use somente as páginas fornecidas, sem acionar ferramentas. Registre lacunas para o agente verificar depois.
 1. FACTUALIDADE: NUNCA invente cláusulas, artigos, números de página ou valores.
 2. EVIDÊNCIAS E PÁGINAS: Para cada regra ou fato encontrado, informe a referência exata da página (ex: "Pág. 3", "Pág. 5 - Art. 12").
 3. ESTRUTURA DE EVIDÊNCIAS: Identifique o trecho textual exato (quoted_excerpt) e faça o resumo (summary).
@@ -812,6 +815,7 @@ ToolRegistry.registerTool({
       documentId: { type: 'string', description: 'ID específico do documento na Auditoria (opcional)' },
       pageMin: { type: 'integer', description: 'Número da página inicial para filtrar o intervalo (opcional)' },
       pageMax: { type: 'integer', description: 'Número da página final para filtrar o intervalo (opcional)' },
+      offset: { type: 'integer', description: 'Use proximo_offset da pesquisa anterior para continuar a mesma busca.' },
       limit: { type: 'integer', description: 'Quantidade máxima de trechos retornados (padrão 10)' },
     },
     required: ['query'],

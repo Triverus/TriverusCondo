@@ -579,6 +579,35 @@ describe('TRIVERUS Etapa 2A — Integração Real dos Agentes à Auditoria (Cen�
     }
   });
 
+  test('Revisa omissões uma única vez com o mesmo modelo e sem novas ferramentas', async () => {
+    const rows = mockDb.tables.auditoria_documentos_index;
+    rows.push({ ...rows[0], id: 'next', page_number: 15, content: 'Locação por temporada implica multa.', content_clean: 'locacao por temporada implica multa.' });
+    openRouterHandler = async (body, n) => {
+      const message = n === 1 ? {
+        content: null,
+        tool_calls: [{ id: 'lookup', type: 'function', function: { name: 'search_document_content', arguments: '{"query":"temporada"}' } }],
+      } : { content: n === 2 ? 'Prazo de 90 dias (p. 14).' : 'Prazo de 90 dias (p. 14) e multa (p. 15).' };
+      return { choices: [{ message }], model: 'google/gemini-2.5-flash' };
+    };
+    const res = await fetch(baseUrl + '/api/condo/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer tok-colab-owner' },
+      body: JSON.stringify({
+        agentId: 'agent-auditor-1',
+        messages: [{ role: 'user', content: 'Quais as regras para locação por temporada?' }],
+        client_context: { mode: 'auditoria', condoId: 'condo-a', category: 'convencao', stage: 'Convenção' },
+      }),
+    });
+    const data = await res.json();
+    assert.equal(res.status, 200);
+    assert.equal(openRouterCapturedRequests.length, 3);
+    const review = openRouterCapturedRequests[2];
+    assert.match(review.messages.at(-1).content, /sanções/);
+    assert.equal(review.tools, undefined);
+    assert.equal(review.model, openRouterCapturedRequests[0].model);
+    assert.match(data.text, /multa/);
+  });
+
   test('Cenário A — Chat contextual da Auditoria envia agentId + contexto real e backend resolve agente, capacidades e política no Supabase', async () => {
     openRouterHandler = async (body, callNum) => {
       if (callNum === 1) {
