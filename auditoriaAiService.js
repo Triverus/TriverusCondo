@@ -187,7 +187,7 @@ async function extractAuditoriaPdfText(params) {
     readingQuality = isScanned ? 'sem_camada_texto' : totalChars > 500 ? 'alta' : totalChars > 150 ? 'media' : 'baixa';
   } else {
     const extraction = await extractPdfTextByPages(pdfBuffer, fileName);
-    if (!extraction.ok) {
+    if (!extraction.ok && extraction.readingQuality !== 'sem_camada_texto') {
       throw new AuditoriaAiError(
         422,
         'pdf_text_extraction_failed',

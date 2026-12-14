@@ -547,7 +547,8 @@ export async function executeAgentChat(options) {
       const orRes = await createOpenRouterChatCompletion({
         model: modelInfo.canonicalModel,
         messages: [...conversationMessages],
-        max_tokens: brainParams.maxOutputTokens,
+        max_tokens: citations && modelInfo.canonicalModel.startsWith('anthropic/')
+          ? Math.max(brainParams.maxOutputTokens, 4096) : brainParams.maxOutputTokens,
         temperature: temperatureToSend,
         tools: reviewed ? undefined : toolsPayload,
         user: activeToolContext.userId,
@@ -756,6 +757,9 @@ export async function executeAgentChat(options) {
       finalContent = requestedSources && !citations.hasSources() && !/pendente|processamento|não (?:foi possível|encontrei|localizei|consegui)|indisponível|aguarde/i.test(finalContent)
         ? '⚠️ Não consegui recuperar evidências para confirmar a resposta. Verifique se o documento desta etapa já foi processado.'
         : citations.check(finalContent).text;
+    }
+    if (citations && finalContent?.trim() && ['length', 'max_tokens'].includes(finalResponseMeta?.finishReason || '')) {
+      finalContent = '⚠️ Resposta parcial. O modelo atingiu o limite de saída. Confira os dados antes de concluir a auditoria.\n\n' + finalContent;
     }
     const ok = Boolean(finalContent && finalContent.trim());
     const responseText = ok
