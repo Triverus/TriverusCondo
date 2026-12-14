@@ -27,3 +27,31 @@ test('Drive permite PDF e XLSX, mas não arquivos arbitrários', () => {
   assert.equal(isSupportedAuditDocument('extrato.pdf'), true);
   assert.equal(isSupportedAuditDocument('programa.exe'), false);
 });
+
+test('Leitura reutiliza somente a versão ativa completa e correspondente ao arquivo no Drive', async () => {
+  const { readPublishedDocument } = await import('../auditoriaDocumentProcessor.js');
+  const { createHash } = await import('node:crypto');
+  const buffer = Buffer.from('arquivo');
+  const status = { active_version: 3, total_chunks: 2, total_pages: 3, condo_id: 'c', document_id: 'd', drive_file_id: 'f' };
+  const filters = {};
+  const rows = [
+    { page_number: 2, chunk_index: 0, content: '[OCR local] Regras de uso do salão' },
+    { page_number: 2, chunk_index: 1, content: 'Festas familiares.' },
+  ];
+  const db = {
+    from() { return this; }, select() { return this; }, order() { return this; },
+    eq(key, value) { filters[key] = value; return this; },
+    range(start) { return { data: rows.slice(start, start + 1) }; },
+  };
+  const read = () => readPublishedDocument(db, status, buffer);
+  const result = await read();
+  assert.deepEqual(filters, { condo_id: 'c', document_id: 'd', drive_file_id: 'f', indexing_version: 3, file_hash: createHash('sha256').update(buffer).digest('hex') });
+  assert.equal(result.totalPages, 3);
+  assert.equal(result.pages[0].pageNumber, 2);
+  assert.equal(result.readingQuality, 'media');
+  assert.match(result.pages[0].text, /salão\nFestas/);
+  rows[1].chunk_index = 2;
+  assert.equal(await read(), null);
+  rows.pop();
+  assert.equal(await read(), null);
+});

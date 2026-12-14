@@ -1,4 +1,4 @@
-import { MAX_DOCUMENT_BYTES } from './auditoriaDocumentProcessor.js';
+import { MAX_DOCUMENT_BYTES, readPublishedDocument } from './auditoriaDocumentProcessor.js';
 import { ToolRegistry } from './src/tools/registry.js';
 import { resolveUserAuth, removeAccents } from './crmTools.js';
 import { getDriveFileStream } from './googleDriveService.js';
@@ -367,6 +367,7 @@ export async function runReadAuditoriaDocumento(args, context) {
     const driveFileName = targetDoc.drive_file_name || 'Documento Auditoria PDF';
     const docCategory = targetDoc.category || effectiveCategory || 'auditoria';
 
+    let publishedStatus = null;
     let documentStatusBeforeRead = 'sem_registro_indexacao';
     try {
       const { data: statusRows } = await supabaseAdmin
@@ -380,6 +381,9 @@ export async function runReadAuditoriaDocumento(args, context) {
         documentStatusBeforeRead = docStatus.indexing_status;
       }
       if (!context?._testPdfBuffer) {
+        if (docStatus?.indexing_status === 'indexed' && docStatus.document_id === targetDoc.id && docStatus.drive_file_id === driveFileId) {
+          publishedStatus = docStatus;
+        }
         if (docStatus?.indexing_status === 'pending' || docStatus?.indexing_status === 'indexing') {
           return {
             ok: false,
@@ -498,7 +502,16 @@ export async function runReadAuditoriaDocumento(args, context) {
       };
     }
 
-    const extracted = await extractPdfTextByPages(pdfBuffer, driveFileName);
+    const extracted = publishedStatus
+      ? await readPublishedDocument(supabaseAdmin, publishedStatus, pdfBuffer)
+      : await extractPdfTextByPages(pdfBuffer, driveFileName);
+    if (!extracted) {
+      return {
+        ok: false,
+        error: 'document_index_unavailable',
+        message: 'Não foi possível confirmar a versão completa do documento no índice. Verifique a sincronização da pasta antes de consultar novamente.',
+      };
+    }
     pdfBuffer = null;
     if (!extracted.ok || extracted.isScanned || extracted.readingQuality === 'sem_camada_texto') {
       return {

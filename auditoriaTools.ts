@@ -1,4 +1,4 @@
-import { MAX_DOCUMENT_BYTES } from './auditoriaDocumentProcessor.js';
+import { MAX_DOCUMENT_BYTES, readPublishedDocument } from './auditoriaDocumentProcessor.js';
 import { ToolRegistry, type ToolContext } from './src/tools/registry.ts';
 import { resolveUserAuth, removeAccents } from './crmTools.ts';
 import { getDriveFileStream } from './googleDriveService.ts';
@@ -438,7 +438,8 @@ export async function runReadAuditoriaDocumento(args: any, context: ToolContext)
     const docCategory = targetDoc.category || effectiveCategory || 'auditoria';
 
     // Verificar status de indexação conhecido quando não houver buffer de teste explícito.
-    // Documentos com status 'sem_registro_indexacao', 'pending' ou 'erro_extracao' prosseguem normalmente para leitura direta.
+
+    let publishedStatus = null;
     let documentStatusBeforeRead = 'sem_registro_indexacao';
     try {
       const { data: statusRows } = await supabaseAdmin
@@ -452,6 +453,9 @@ export async function runReadAuditoriaDocumento(args: any, context: ToolContext)
         documentStatusBeforeRead = docStatus.indexing_status;
       }
       if (!(context as any)?._testPdfBuffer) {
+        if (docStatus?.indexing_status === 'indexed' && docStatus.document_id === targetDoc.id && docStatus.drive_file_id === driveFileId) {
+          publishedStatus = docStatus;
+        }
         if (docStatus?.indexing_status === 'pending' || docStatus?.indexing_status === 'indexing') {
           return {
             ok: false,
@@ -574,7 +578,16 @@ export async function runReadAuditoriaDocumento(args: any, context: ToolContext)
     }
 
     // 4. Extração local de texto por página (preserva política de privacidade e evita plugins OCR externos)
-    const extracted = await extractPdfTextByPages(pdfBuffer, driveFileName);
+    const extracted = publishedStatus
+      ? await readPublishedDocument(supabaseAdmin, publishedStatus, pdfBuffer)
+      : await extractPdfTextByPages(pdfBuffer, driveFileName);
+    if (!extracted) {
+      return {
+        ok: false,
+        error: 'document_index_unavailable',
+        message: 'Não foi possível confirmar a versão completa do documento no índice. Verifique a sincronização da pasta antes de consultar novamente.',
+      };
+    }
     pdfBuffer = null as any;
     if (!extracted.ok || extracted.isScanned || extracted.readingQuality === 'sem_camada_texto') {
       return {

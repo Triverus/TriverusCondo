@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { PDFParse } from 'pdf-parse';
 import ExcelJS from 'exceljs';
@@ -78,20 +79,27 @@ export async function completePdfWithLocalOcr(buffer, extraction) {
   const candidates = extraction.pages.filter(page => needsOcr(page.text));
   if (!candidates.length) return extraction;
 
+  // Para digitalizações integrais, reduza o consumo de memória do OCR.
+  const compact = candidates.length === extraction.pages.length && candidates.length >= 10;
   const parser = new PDFParse({ data: new Uint8Array(buffer) });
   let worker;
   try {
-    worker = await createWorker('por', 1, { langPath, cacheMethod: 'none' });
+    worker = await createWorker('por', 1, { langPath: compact ? langPath + '_best_int' : langPath, cacheMethod: 'none' });
     await worker.setParameters({ tessedit_pageseg_mode: PSM.AUTO, preserve_interword_spaces: '1' });
     const pages = extraction.pages.map(page => ({ ...page }));
     let recognizedChars = 0;
     const deadline = Date.now() + 6 * 60 * 1000;
     for (const candidate of candidates) {
       if (Date.now() >= deadline) throw new Error('Tempo máximo de OCR local excedido; documento requer processamento em partes.');
-      const screenshot = await parser.getScreenshot({ partial: [candidate.pageNumber], desiredWidth: 2200, imageDataUrl: false, imageBuffer: true });
+      const screenshot = await parser.getScreenshot({ partial: [candidate.pageNumber], desiredWidth: compact ? 1550 : 2200, imageDataUrl: false, imageBuffer: true });
       const image = screenshot.pages[0]?.data;
       if (!image?.length) throw new Error(`Não foi possível renderizar a página ${candidate.pageNumber}.`);
-      const { data } = await worker.recognize(Buffer.from(image));
+      let timer;
+      const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Tempo de OCR excedido na página ' + candidate.pageNumber)), Math.min(90000, Math.max(1, deadline - Date.now())));
+      });
+      const { data } = await Promise.race([worker.recognize(Buffer.from(image)), timeout])
+        .finally(() => clearTimeout(timer));
       const recognized = data.text.trim();
       recognizedChars += recognized.replace(/\s/g, '').length;
       const page = pages.find(item => item.pageNumber === candidate.pageNumber);
@@ -109,4 +117,41 @@ export async function completePdfWithLocalOcr(buffer, extraction) {
     await worker?.terminate();
     await parser.destroy();
   }
+}
+
+// O arquivo atual do Drive deve corresponder à versão publicada. Nunca misture
+// páginas antigas, parciais ou de outro condomínio na leitura direta do agente.
+export async function readPublishedDocument(db, status, buffer) {
+  if (!status?.active_version || !status.total_chunks || !status.total_pages) return null;
+  const hash = createHash('sha256').update(buffer).digest('hex');
+  const pages = [];
+  let seen = 0;
+  let nextChunk = 0;
+  while (seen < status.total_chunks) {
+    const { data, error } = await db.from('auditoria_documentos_index')
+      .select('page_number,chunk_index,content')
+      .eq('condo_id', status.condo_id)
+      .eq('document_id', status.document_id)
+      .eq('drive_file_id', status.drive_file_id)
+      .eq('indexing_version', status.active_version)
+      .eq('file_hash', hash)
+      .order('page_number').order('chunk_index')
+      .range(seen, Math.min(seen + 199, status.total_chunks - 1));
+    if (error || !data?.length) return null;
+    for (const row of data) {
+      if (row.page_number < 1 || row.page_number > status.total_pages) return null;
+      if (pages.at(-1)?.pageNumber !== row.page_number) {
+        pages.push({ pageNumber: row.page_number, text: '' });
+        nextChunk = 0;
+      }
+      if (row.chunk_index !== nextChunk++ || !row.content) return null;
+      pages.at(-1).text += (row.chunk_index ? '\n' : '') + row.content;
+      seen++;
+    }
+  }
+  if (seen !== status.total_chunks) return null;
+  const extracted = result(pages);
+  extracted.totalPages = status.total_pages;
+  if (pages.some(page => page.text.includes('[OCR local'))) extracted.readingQuality = 'media';
+  return extracted;
 }
