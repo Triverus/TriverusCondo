@@ -37,3 +37,19 @@ test('Leitura direta requer trecho literal em uma página inequívoca e ignora a
   assert.deepEqual(verifiedExcerpts([{quoted_excerpt:'Regras inventadas'}],pages),[]);
   assert.deepEqual(verifiedExcerpts(undefined,pages),[]);
 });
+
+test('OCR com ruído antes da numeração não atribui taxa ao item anterior', () => {
+  const registry = createCitationRegistry();
+  registry.attach('read_document_section',{ok:true,documento_id:'r',nome_arquivo:'Regimento.pdf',pagina:7,
+    conteudo_pagina:"1. O salão se destina a festividades; '       4. O valor é 10%, com desconto de 20%; 5. O morador deve estar em dia."});
+  assert.equal(registry.check('Taxa de 10%, desconto de 20% [[E2]].').ok,false);
+  assert.match(registry.check('Taxa de 10%, desconto de 20% [[E3]].').text,/item 4/);
+});
+
+test('Duas seções da mesma página podem ter itens com numeração repetida',()=>{
+  const registry = createCitationRegistry();
+  registry.attach('read_document_section',{ok:true,documento_id:'r',nome_arquivo:'Regimento.pdf',pagina:7,
+    conteudo_pagina:'4. O animal deve ser vacinado.\nV. Salão\n4. A taxa é 10%.'});
+  assert.equal(registry.check('Taxa de 10% [[E2]]').ok,false);
+  assert.match(registry.check('Taxa de 10% [[E3]]').text,/item 4/);
+});

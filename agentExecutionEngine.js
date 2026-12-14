@@ -699,7 +699,7 @@ export async function executeAgentChat(options) {
             continue;
           }
           const cue = [reviewCue(lastUserMsg, orRes.content, collectedToolResults),
-            citationIssue ? 'Corrija as citações. Use somente os marcadores exatos das fontes desta consulta, sem indicar manualmente arquivo, página ou número de item. Se não houver suporte, informe a pendência.' : ''
+            citationIssue ? 'Confira percentuais no trecho exato da taxa ou desconto. Corrija as citações. Use somente os marcadores exatos das fontes desta consulta, sem indicar manualmente arquivo, página ou número de item. Se não houver suporte, informe a pendência.' : ''
           ].filter(Boolean).join(' ');
           if (cue) {
             reviewed = true;
@@ -724,7 +724,7 @@ export async function executeAgentChat(options) {
       const synthRes = await createOpenRouterChatCompletion({
         model: modelInfo.canonicalModel,
         messages: synthMessages,
-        max_tokens: brainParams.maxOutputTokens,
+        max_tokens: citations ? Math.max(brainParams.maxOutputTokens, 4096) : brainParams.maxOutputTokens,
         temperature: temperatureToSend,
         user: activeToolContext.userId,
         privacy: privacyContext,
