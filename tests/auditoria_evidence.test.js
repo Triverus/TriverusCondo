@@ -53,3 +53,20 @@ test('Previsão orçamentária: uma revisão de fontes mantém o escopo dos seis
   assert.deepEqual(missingSections('Qual a taxa?', draft), []);
   assert.deepEqual(missingSections('1.200,00\n2.300,00', draft), []);
 });
+
+test('Orçamento inclui abas relacionadas e sinaliza recorte de aba grande, isolando arquivos', () => {
+  const data = [row('a',1,'ABA "ORDINÁRIA"\n' + 'x'.repeat(23000) + '\nA98: DESPESAS | N98: 100'),
+    row('a',4,'ABA "QUADRO DE RATEIO"\nH2: fórmula=G2 | resultado armazenado=100'),
+    row('a',7,'ABA "PREVISÃO"\nG63: 100'),row('b',4,'ABA "RATEIO"\nDados de outro arquivo')];
+  const result = evidenceWindow(data,[{...hit('a',1),nome_arquivo:'a.xlsx'}],0,3);
+  assert.deepEqual(result.paginas_contexto.map(p=>p.pagina),[1,4,7]);
+  assert.equal(result.contexto_parcial,true);
+  assert.equal(result.paginas_contexto[0].recorte_parcial,true);
+  assert.match(result.paginas_contexto[0].texto,/N98: 100/);
+  const q = 'Avalie o orçamento e o rateio';
+  const draft = 'Total anual: 100,00\nMensal: 100,00\nSolicito memorial.';
+  const cue = auditRevision(q,draft,[result],false);
+  assert.match(cue,/12 meses/);
+  assert.match(cue,/cota, fundos/);
+  assert.equal(auditRevision(q,'Mensal: 100,00\nAnual: 1.200,00',[result],false),'');
+});

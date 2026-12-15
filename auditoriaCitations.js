@@ -79,7 +79,7 @@ export function createCitationRegistry() {
       }));
       // Avoid repeating isolated chunks already present in full context.
       const results = (result.results || []).filter(r => !paginas_contexto.some(p =>
-        p.documento_id === r.documento_id && p.pagina === r.pagina && p.texto)).map(r => ({
+        p.documento_id === r.documento_id && p.pagina === r.pagina && p.texto && (!p.recorte_parcial || p.texto.includes(r.trecho_original)))).map(r => ({
         ...r, trecho_original: annotate(r.documento_id, r.nome_arquivo, r.pagina, r.trecho_original),
       }));
       return { ...result, paginas_contexto, results };

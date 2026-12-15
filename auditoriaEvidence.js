@@ -6,6 +6,7 @@ Para regras, confira cada item pertinente até a seção seguinte: quem pode usa
 Para auditorias e comparações, confira os documentos relevantes disponíveis na etapa autorizada. Separe períodos e versões, confronte valores, datas e critérios, mostre as contas e cite as fontes de cada divergência. Não conclua irregularidade a partir de uma lacuna. Diferencie fato, hipótese e pendência.
 Para pedidos numerados, responda com uma seção por ponto, mantendo a numeração original (1. Título, 2. Título etc.), inclusive na revisão. Verifique a cobertura antes de finalizar.
 Em planilhas, identifique a vigência pelas evidências. Indique as células de origem quando disponíveis. Recalcule os totais e reajustes quando os dados permitirem, mostre a operação e compare com o valor registrado. Separe períodos, evite somar subtotais em duplicidade e sinalize projeções. Se houver divergência, quantifique-a e peça a memória de cálculo quando a causa não estiver demonstrada.
+Em orçamentos, diferencie a vigência anual da periodicidade dos valores. Rastreie emissão, despesas e resultado pelas células precedentes. Nunca trate despesa como déficit só pelo rótulo. Se projetar 12 meses, explicite a hipótese e multiplique a base mensal por 12. Confira o quadro de rateio antes de pedir um memorial. Leia quantidade, fração, cota ordinária, fundos e total unitário de cada grupo, inclusive resultados armazenados. Compare a soma ponderada à meta e explique diferenças de precisão. Compare o fundo atual com o proposto. Não presuma referência circular a partir de #REF! ou #VALUE!.
 Antes de concluir, confira sua resposta contra as páginas consultadas, inclusive as últimas. Identifique cobertura parcial, documentos pendentes e OCR ambíguo quando afetarem a conclusão. Se faltar informação decisiva após as consultas, entregue os achados confirmados e faça uma pergunta específica sobre o documento, período ou dado necessário. Não peça novamente informações disponíveis nem presuma que uma pasta vazia significa ausência de ocorrências.`;
 
 const normalize = value => String(value).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
@@ -52,6 +53,26 @@ export async function loadScopedChunks(db, condoId, categories, doc, min, max) {
   return { data, error: null, limited: true };
 }
 
+// Only use rows from the scoped workbook. Keep complete lines with their cell addresses.
+function sheetExcerpt(text, hits, budget) {
+  const lines = text.split('\n');
+  const selected = new Set();
+  const add = i => {
+    if (selected.has(i) || !lines[i]?.trim() || lines[i].length + 1 > budget) return;
+    selected.add(i);
+    budget -= lines[i].length + 1;
+  };
+  add(0);
+  const relevant = new Set(hits.map(h => h.trecho_original).filter(Boolean)
+    .flatMap(chunk => chunk.split('\n')));
+  const totals = /\b(total|despesas|receitas|emissao atual|proposta de reajuste|media deficit|saldo final)\b/;
+  for (const test of [
+    line => totals.test(normalize(line)),
+    line => relevant.has(line),
+  ]) lines.forEach((line,i) => { if (test(line)) add(i); });
+  return [...selected].sort((a,b) => a-b).map(i => lines[i]).join('\n');
+}
+
 // Give each matching file a turn before expanding nearby pages of one file.
 export function evidenceWindow(rows, matches, offset, limit, limited = false) {
   const start = Math.max(0, Math.trunc(Number(offset) || 0));
@@ -68,6 +89,16 @@ export function evidenceWindow(rows, matches, offset, limit, limited = false) {
     if (!firstByDoc.has(hit.documento_id)) firstByDoc.set(hit.documento_id, hit);
   }
   const anchors = [...firstByDoc.values()].slice(0, Math.min(6, limit)).concat(selected);
+  // Include linked budget and apportionment tabs even if they did not match the same words.
+  const workbookHits = new Map(anchors.filter(h => /\.xlsx$/i.test(h.nome_arquivo))
+    .map(h => [h.documento_id, h]));
+  for (const parts of pages.values()) {
+    const row = parts[0];
+    const hit = workbookHits.get(row.document_id);
+    if (hit && /^aba "[^"]*(rateio|previsao|orcamento|ordinaria)/.test(normalize(row.content))) {
+      anchors.push({...hit, pagina: row.page_number});
+    }
+  }
   const included = new Set();
   const context = [];
   let budget = 22000;
@@ -79,9 +110,15 @@ export function evidenceWindow(rows, matches, offset, limit, limited = false) {
       const parts = pages.get(id);
       if (!parts || included.has(id)) continue;
       included.add(id);
-      const text = parts.sort((a,b) => a.chunk_index - b.chunk_index).map(c => c.content).join('\n');
+      let text = parts.sort((a,b) => a.chunk_index - b.chunk_index).map(c => c.content).join('\n');
+      let partial = false;
+      if (/\.xlsx$/i.test(hit.nome_arquivo) && text.length > 22000) {
+        clipped = partial = true;
+        text = sheetExcerpt(text, selected.filter(m => m.documento_id === hit.documento_id && m.pagina === n), Math.min(6000, budget));
+        if (!text) continue;
+      }
       if (budget < text.length || context.length >= 8) { clipped = true; continue; }
-      context.push({ documento_id: hit.documento_id, arquivo: hit.nome_arquivo, pagina: n, texto: text });
+      context.push({ documento_id: hit.documento_id, arquivo: hit.nome_arquivo, pagina: n, texto: text, ...(partial ? { recorte_parcial: true } : {}) });
       budget -= text.length;
     }
   }
@@ -141,7 +178,30 @@ export const consolidateAudit = 'Entregue uma resposta completa à solicitação
 
 export function auditRevision(question, draft, tools, citationIssue) {
   const missing = missingSections(question, draft);
+  const budgetChecks = [];
+  if (/orcament|rateio|cota condominial/.test(normalize(question))) {
+    const answer = normalize(draft);
+    const monthly = new Set();
+    const yearly = new Set();
+    for (const line of answer.split('\n')) {
+      const month = /\b(mensal|mensais)\b/.test(line);
+      const year = /\b(anual|anuais)\b/.test(line);
+      if (month === year) continue;
+      for (const amount of line.match(/\b[1-9][0-9.]*,\d{2}\b/g) || []) {
+        (month ? monthly : yearly).add(amount.replaceAll('.', ''));
+      }
+    }
+    if ([...monthly].some(x => yearly.has(x))) {
+      budgetChecks.push('O mesmo valor aparece como mensal e anual. Verifique a periodicidade nas fontes e calcule a projeção de 12 meses separadamente, indicando a hipótese.');
+    }
+    const hasAllocation = tools.some(result => (result.paginas_contexto || []).some(page =>
+      /rateio/.test(normalize(page.texto)) && /resultado armazenado=\d/.test(page.texto)));
+    if (hasAllocation && /memoria|nao (?:consta|apresenta|informa|foi possivel)/.test(answer)) {
+      budgetChecks.push('Há fórmulas com resultados armazenados na aba de rateio. Confira cota, fundos e total por grupo e suas células antes de pedir dados adicionais.');
+    }
+  }
   const cues = [
+    ...budgetChecks,
     missing.length ? 'Não identifiquei seções numeradas para os pontos ' + missing.join(', ') + '. Confira e complete esses pontos.' : '',
     reviewCue(question, draft, tools),
     citationIssue ? 'Corrija as referências de toda a análise usando apenas marcadores exatos das fontes consultadas. Vincule cada valor ao trecho que o sustenta. Não escreva manualmente arquivo, página ou item.' : '',
