@@ -1,5 +1,5 @@
 import { createCitationRegistry, citationRules } from './auditoriaCitations.js';
-import { investigationRules, reviewCue } from './auditoriaEvidence.js';
+import { investigationRules, auditRevision, consolidateAudit, missingSections } from './auditoriaEvidence.js';
 import { ToolRegistry } from './src/tools/registry.js';
 import {
   resolveModelCapability,
@@ -696,12 +696,10 @@ export async function executeAgentChat(options) {
           if (!requestedSources && !citations.hasSources() && toolsPayload && iterationCount === 1 &&
               (citationIssue || /regimento|convenção|documento|audite|fundamente|regras|reserva|contrato|extrato/i.test(lastUserMsg))) {
             requestedSources = true;
-            conversationMessages.push({ role: 'user', content: 'Consulte a fonte desta etapa com search_document_content antes de responder. Não reutilize citações do histórico.' });
+            conversationMessages.push({ role: 'user', content: consolidateAudit + ' Consulte a fonte desta etapa com search_document_content antes de responder. Não reutilize citações do histórico.' });
             continue;
           }
-          const cue = [reviewCue(lastUserMsg, orRes.content, collectedToolResults),
-            citationIssue ? 'Confira percentuais no trecho exato da taxa ou desconto. Corrija as citações. Use somente os marcadores exatos das fontes desta consulta, sem indicar manualmente arquivo, página ou número de item. Se não houver suporte, informe a pendência.' : ''
-          ].filter(Boolean).join(' ');
+          const cue = auditRevision(lastUserMsg, orRes.content, collectedToolResults, citationIssue);
           if (cue) {
             reviewed = true;
             conversationMessages.push({ role: 'assistant', content: orRes.content }, { role: 'user', content: cue });
@@ -718,7 +716,7 @@ export async function executeAgentChat(options) {
         ...conversationMessages,
         {
           role: 'user',
-          content: 'Por favor, elabore uma resposta clara e objetiva em português apresentando os dados e resultados encontrados na consulta.',
+          content: citations ? consolidateAudit : 'Por favor, elabore uma resposta clara e objetiva em português apresentando os dados e resultados encontrados na consulta.',
         },
       ];
 
@@ -757,6 +755,13 @@ export async function executeAgentChat(options) {
       finalContent = requestedSources && !citations.hasSources() && !/pendente|processamento|não (?:foi possível|encontrei|localizei|consegui)|indisponível|aguarde/i.test(finalContent)
         ? '⚠️ Não consegui recuperar evidências para confirmar a resposta. Verifique se o documento desta etapa já foi processado.'
         : citations.check(finalContent).text;
+    }
+    if (citations?.hasSources() && finalContent?.trim() && !finalContent.startsWith('⚠️')) {
+      const missing = missingSections(lastUserMsg, finalContent);
+      if (missing.length) {
+        finalContent = '⚠️ Confira a cobertura. Não identifiquei seções numeradas para os pontos ' +
+          missing.join(', ') + '.\n\n' + finalContent;
+      }
     }
     if (citations && finalContent?.trim() && ['length', 'max_tokens'].includes(finalResponseMeta?.finishReason || '')) {
       finalContent = '⚠️ Resposta parcial. O modelo atingiu o limite de saída. Confira os dados antes de concluir a auditoria.\n\n' + finalContent;

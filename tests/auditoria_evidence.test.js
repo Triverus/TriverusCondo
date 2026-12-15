@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { evidenceWindow, reviewCue, loadScopedChunks, searchTerms } from '../auditoriaEvidence.js';
+import { evidenceWindow, reviewCue, loadScopedChunks, searchTerms, auditRevision, missingSections } from '../auditoriaEvidence.js';
 
 const hit = (id, n) => ({ documento_id: id, pagina: n, nome_arquivo: id + '.pdf' });
 const row = (id, n, content) => ({ document_id: id, page_number: n, chunk_index: 0, content });
@@ -36,4 +36,20 @@ test('Busca contextual exclui outras versões, arquivos pendentes e outros condo
         [chunk,{...chunk,indexing_version:1},{...chunk,condo_id:'z'},{...chunk,document_id:'p'}] };
   }};
   assert.deepEqual((await loadScopedChunks(db,'c',['atas'],'',null,null)).data,[chunk]);
+});
+
+
+test('Previsão orçamentária: uma revisão de fontes mantém o escopo dos seis pedidos', () => {
+  const q = 'Analise a previsão.\n1. Vigência\n2. Receitas e despesas\n3. Totais\n4. Rateio\n5. Divergências\n6. Confronto';
+  const draft = '### 5. Divergências\nReajustes conferidos.';
+  const cue = auditRevision(q, draft, [], true);
+  assert.match(cue, /1, 2, 3, 4, 6/);
+  assert.match(cue, /marcadores/);
+  assert.doesNotMatch(cue, /taxa ou desconto/);
+  assert.match(auditRevision(q, draft, [], false), /1, 2, 3, 4, 6/);
+  const full = '1. Vigência\n**2. Contas**\n### 3. Totais\n4) Rateio pendente\n5. Divergências\n6. Confronto';
+  assert.equal(auditRevision(q, full, [], false), '');
+  assert.match(auditRevision(q, full, [], true), /Preserve cada achado/);
+  assert.deepEqual(missingSections('Qual a taxa?', draft), []);
+  assert.deepEqual(missingSections('1.200,00\n2.300,00', draft), []);
 });
