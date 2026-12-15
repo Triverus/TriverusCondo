@@ -1,3 +1,4 @@
+import { comparisonResponse } from './comparisonResponse.js';
 import { isSpreadsheet, XLSX_MIME } from './auditoriaDocumentProcessor.js';
 import { auditoriaWorker } from './auditoriaWorkerService.ts';
 import express from 'express';
@@ -5583,6 +5584,10 @@ async function handleAgentChat(req: express.Request, res: express.Response) {
     content: typeof m.content === 'string' ? m.content : JSON.stringify(m.content),
   }));
 
+  const respond = comparisonResponse(res, Boolean(
+    verifiedAuditoriaContext && adminOpenRouterOverride && req.body?.comparison === true
+  ));
+
   try {
     console.log('[AgentChat Trace Start]', JSON.stringify({
       requestId,
@@ -5627,7 +5632,7 @@ async function handleAgentChat(req: express.Request, res: express.Response) {
       executionTrace: executionRes.executionTrace || null,
     }));
 
-    return res.status(200).json({
+    return respond({
       ok: executionRes.ok,
       success: executionRes.ok,
       request_id: requestId,
@@ -5653,7 +5658,7 @@ async function handleAgentChat(req: express.Request, res: express.Response) {
   } catch (err: any) {
     console.error(`[Agent Chat Execution Error req:${requestId}]:`, err?.message || err);
 
-    return res.status(200).json({
+    return respond({
       ok: false,
       success: false,
       request_id: requestId,

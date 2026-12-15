@@ -11,7 +11,7 @@ type Candidate = {
   id: string; name?: string; developer?: string; supportsTools: boolean; maxPrivacyCompatible: boolean; safetyRetentionCompatible: boolean;
   pricing?: { inputPerMillionUsd: number | null; outputPerMillionUsd: number | null };
 };
-type Answer = { model: string; content: string; elapsed: number };
+type Answer = { model: string; content: string; elapsed: number; pending?: boolean; failed?: boolean };
 
 const shortcut = 'anthropic/claude-haiku-5.5';
 const normalize = (text: string) => text.toLowerCase().replace(/[^a-z0-9]+/g, '');
@@ -72,25 +72,46 @@ export default function AuditoriaComparison({agent, condoId, category, initialQu
     return () => controller.abort();
   }, [agent.modelId, agent.dataPrivacyPolicy, agent.dataPrivacyAcknowledged]);
 
-  async function compare() {
+  async function compare(retryIndex?: number) {
     if (busy || !selected || !question.trim()) return;
     setBusy(true);
-    setAnswers([]);
+    setNotice('');
     try {
       const headers = await accessHeaders();
-      const ask = async (model: string): Promise<Answer> => {
+      const pair = [agent.modelId, second];
+      const pending = pair.map(model => ({model, content: '', pending: true, elapsed: 0}));
+      setAnswers(previous => pending.map((item, i) =>
+        retryIndex == null || retryIndex === i ? item : previous[i]));
+      await Promise.all(pair.map(async (model, i) => {
+        if (retryIndex != null && i !== retryIndex) return;
         const start = performance.now();
+        let answer: Answer = {model, content: '', elapsed: 0, failed: true};
         try {
-          const res = await fetch('/api/condo/chat', { method: 'POST', headers, body: JSON.stringify({
-            agentId: agent.id, openrouter_model_override: model,
-            messages: [{role: 'user', content: question.trim()}],
-            client_context: { mode: 'auditoria', condoId, category },
-          }) });
-          const data = await res.json();
-          return { model: data.model_used || model, content: data.text || data.message || 'Consulta indisponível.', elapsed: performance.now() - start };
-        } catch { return { model, content: 'Falha na conexão com o servidor.', elapsed: performance.now() - start }; }
-      };
-      setAnswers(await Promise.all([ask(agent.modelId), ask(second)]));
+          const res = await fetch('/api/condo/chat', { method: 'POST', headers,
+            signal: AbortSignal.timeout(240000), body: JSON.stringify({
+              agentId: agent.id, openrouter_model_override: model, comparison: true,
+              messages: [{role: 'user', content: question.trim()}],
+              client_context: { mode: 'auditoria', condoId, category },
+            }) });
+          if ([408, 504, 524].includes(res.status)) {
+            answer.content = `Tempo de espera esgotado (HTTP ${res.status}).`;
+          } else if (!res.headers.get('content-type')?.includes('application/json')) {
+            answer.content = `Resposta inesperada do servidor (HTTP ${res.status}).`;
+          } else {
+            const data = await res.json();
+            const content = data.text || data.message;
+            answer = {model: data.model_used || model, elapsed: 0,
+              failed: !res.ok || data.ok === false || !content,
+              content: content || `Consulta indisponível (HTTP ${res.status}).`};
+          }
+        } catch (err) {
+          answer.content = err instanceof Error && err.name === 'TimeoutError'
+            ? 'A consulta excedeu 4 minutos.'
+            : 'A conexão foi interrompida antes de receber a resposta completa.';
+        }
+        answer.elapsed = performance.now() - start;
+        setAnswers(previous => previous.map((item, index) => index === i ? answer : item));
+      }));
     } catch { setNotice('Não foi possível validar sua sessão.'); }
     finally { setBusy(false); }
   }
@@ -135,10 +156,15 @@ export default function AuditoriaComparison({agent, condoId, category, initialQu
       </section>}
       {notice && <p role="status" className="text-sm text-amber-300">{notice}</p>}
       <textarea aria-label="Pergunta para os dois modelos" disabled={busy} value={question} onChange={e=>{setQuestion(e.target.value);setAnswers([])}} placeholder="Pergunta para os dois modelos" className="w-full rounded-xl bg-[#303034] p-3 text-sm" rows={4}/>
-      <button type="button" onClick={compare} disabled={busy || !selected || !question.trim()} className="rounded-xl bg-orange-600 px-4 py-2 font-semibold text-white disabled:opacity-50">{busy ? 'Consultando…' : 'Consultar os dois modelos'}</button>
+      <button type="button" onClick={() => compare()} disabled={busy || !selected || !question.trim()} className="rounded-xl bg-orange-600 px-4 py-2 font-semibold text-white disabled:opacity-50">{busy ? 'Consultando…' : 'Consultar os dois modelos'}</button>
       <div className="grid gap-4 md:grid-cols-2">{answers.map((a,i)=><article key={i} className="min-w-0 break-words rounded-xl bg-[#27272b] p-4 text-sm">
-        <h3 className="mb-3 font-semibold text-orange-400">{a.model} · {(a.elapsed/1000).toFixed(1)} s</h3>
-        <SafeAgentMarkdown content={a.content} theme="dark"/>
+        <h3 className="mb-3 font-semibold text-orange-400">{a.model} · {a.pending ? 'Consultando…' : (a.elapsed/1000).toFixed(1) + ' s'}</h3>
+        {a.pending ? <p role="status" className="text-slate-300">Aguardando resposta deste modelo…</p>
+          : <SafeAgentMarkdown content={a.content} theme="dark"/>}
+        {a.failed && <button type="button" disabled={busy} onClick={() => compare(i)}
+          className="mt-3 rounded-lg border border-orange-400/50 px-3 py-2 text-orange-300 disabled:opacity-50">
+          Repetir só este modelo (nova consulta paga)
+        </button>}
       </article>)}</div>
     </div>
   </div>;
