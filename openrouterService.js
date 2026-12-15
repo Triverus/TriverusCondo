@@ -1,3 +1,4 @@
+import { assistantText } from './openrouterText.js';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -1161,7 +1162,7 @@ export async function createOpenRouterChatCompletion(options) {
 
     const firstChoice = Array.isArray(data?.choices) ? data.choices[0] : null;
     const message = firstChoice?.message || {};
-    const content = typeof message.content === 'string' ? message.content : '';
+    const content = assistantText(message.content);
     const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
 
     const usage =

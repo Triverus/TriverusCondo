@@ -261,7 +261,7 @@ REGRAS DE AUDITORIA DOCUMENTAL (CAPACIDADE AUDITORIA ATIVA):
 ${investigationRules}
 - Se contexto_parcial ou busca_limitada, refine por documento e página ou use proximo_offset. Nunca anuncie revisão integral só por ter encontrado trechos. Se a fonte estiver pendente, explique o que falta sem repetir a leitura.
 - Utilize exclusivamente as ferramentas autorizadas de auditoria (search_document_content, read_document_section, search_auditoria_documentos, search_auditoria_memorias, read_auditoria_documento) para consultar documentos, índices e memórias registradas.
-- Preserve citações exatas de nome do arquivo, página e trechos originais, sem inventar cláusulas ou números.
+- Preserve os marcadores exatos dos trechos originais, sem inventar cláusulas ou números.
 - Nunca afirme que um documento sem registro de status está "pending" no banco; relate fielmente o status retornado ("sem_registro_indexacao", "pending", "indexing", "indexed", "erro_extracao", "tamanho_excedido" ou "sem_camada_texto").
 - Quando o documento estiver sem registro de indexação e houver acesso ao arquivo vinculado no Drive, utilize read_auditoria_documento para leitura direta sob demanda quando aplicável; se estiverem sem camada de texto, excederem o limite ou a informação não constar no documento, informe essa limitação de forma explícita e honesta.${auditoriaContextBlock}`
     : `
@@ -495,7 +495,7 @@ export async function executeAgentChat(options) {
   const citations = isVerifiedAuditoriaScope ? createCitationRegistry() : null;
   let requestedSources = false;
   const auditoriaPromptExtension = agentCapabilities.auditoria
-    ? `\n\nDIRETRIZ DE AUDITORIA DOCUMENTAL VIA OPENROUTER:\n- Priorize ferramentas de busca indexada (search_document_content, read_document_section, search_auditoria_documentos, search_auditoria_memorias, read_auditoria_documento) preservando citações exatas de arquivo, página e trechos originais.\n- Nunca tente habilitar ou invocar plugins externos de OCR/PDF na OpenRouter.`
+    ? `\n\nDIRETRIZ DE AUDITORIA DOCUMENTAL VIA OPENROUTER:\n- Priorize ferramentas de busca indexada (search_document_content, read_document_section, search_auditoria_documentos, search_auditoria_memorias, read_auditoria_documento) citando pelos marcadores originais quando disponíveis.\n- Nunca tente habilitar ou invocar plugins externos de OCR/PDF na OpenRouter.`
     : '';
 
   const conversationMessages = [
@@ -521,6 +521,8 @@ export async function executeAgentChat(options) {
   let iterationCount = 0;
   const MAX_ITERATIONS = 5;
   let reviewed = false;
+  let checkedDraft = '';
+  let auditError = '';
   const lastUserMsg = messages.filter((m) => m.role === 'user').pop()?.content || '';
   let finalContent = null;
   let finalResponseMeta = null;
@@ -692,7 +694,8 @@ export async function executeAgentChat(options) {
         break;
       } else {
         if (citations && !reviewed && iterationCount < MAX_ITERATIONS && orRes.content) {
-          const citationIssue = !citations.check(orRes.content).ok;
+          const validation = citations.check(orRes.content);
+          const citationIssue = !validation.ok;
           if (!requestedSources && !citations.hasSources() && toolsPayload && iterationCount === 1 &&
               (citationIssue || /regimento|convenção|documento|audite|fundamente|regras|reserva|contrato|extrato/i.test(lastUserMsg))) {
             requestedSources = true;
@@ -701,8 +704,11 @@ export async function executeAgentChat(options) {
           }
           const cue = auditRevision(lastUserMsg, orRes.content, collectedToolResults, citationIssue);
           if (cue) {
+            if (validation.ok && citations.hasSources() && !['length', 'max_tokens'].includes(orRes.finishReason || '')) {
+              checkedDraft = orRes.content;
+            }
             reviewed = true;
-            conversationMessages.push({ role: 'assistant', content: orRes.content }, { role: 'user', content: cue });
+            conversationMessages.push({ role: 'assistant', content: orRes.content }, { role: 'user', content: cue + ' ' + citations.revisionHint(validation) });
             continue;
           }
         }
@@ -711,7 +717,7 @@ export async function executeAgentChat(options) {
       }
     }
 
-    if (!finalContent || !finalContent.trim()) {
+    if (!finalContent?.trim() && !checkedDraft) {
       const synthMessages = [
         ...conversationMessages,
         {
@@ -751,10 +757,26 @@ export async function executeAgentChat(options) {
       finalContent = synthRes.content || null;
     }
 
-    if (citations && finalContent?.trim()) {
-      finalContent = requestedSources && !citations.hasSources() && !/pendente|processamento|não (?:foi possível|encontrei|localizei|consegui)|indisponível|aguarde/i.test(finalContent)
-        ? '⚠️ Não consegui recuperar evidências para confirmar a resposta. Verifique se o documento desta etapa já foi processado.'
-        : citations.check(finalContent).text;
+    if (citations) {
+      const validation = finalContent?.trim() ? citations.check(finalContent) : null;
+      if (checkedDraft && (!validation || !validation.ok)) {
+        const draft = citations.check(checkedDraft);
+        finalContent = '⚠️ Revisão inconclusiva. Segue a resposta preliminar. Confira os pontos pendentes.\n\n' + draft.text;
+        auditError = 'audit_review_incomplete';
+      } else if (!validation) {
+        auditError = 'empty_final_content';
+        finalContent = ['length', 'max_tokens'].includes(finalResponseMeta?.finishReason || '')
+          ? '⚠️ O modelo atingiu o limite de saída sem entregar texto utilizável.'
+          : '⚠️ O modelo não entregou texto utilizável na síntese. A análise ficou pendente.';
+      } else if (!validation.ok) {
+        auditError = 'audit_citation_invalid';
+        finalContent = validation.text;
+      } else if (requestedSources && !citations.hasSources() && !/pendente|processamento|não (?:foi possível|encontrei|localizei|consegui)|indisponível|aguarde/i.test(finalContent || '')) {
+        auditError = 'audit_evidence_missing';
+        finalContent = '⚠️ Não consegui recuperar evidências para confirmar a resposta. Verifique se o documento desta etapa já foi processado.';
+      } else {
+        finalContent = validation.text;
+      }
     }
     if (citations?.hasSources() && finalContent?.trim() && !finalContent.startsWith('⚠️')) {
       const missing = missingSections(lastUserMsg, finalContent);
@@ -763,11 +785,11 @@ export async function executeAgentChat(options) {
           missing.join(', ') + '.\n\n' + finalContent;
       }
     }
-    if (citations && finalContent?.trim() && ['length', 'max_tokens'].includes(finalResponseMeta?.finishReason || '')) {
+    if (citations && !auditError && finalContent?.trim() && ['length', 'max_tokens'].includes(finalResponseMeta?.finishReason || '')) {
       finalContent = '⚠️ Resposta parcial. O modelo atingiu o limite de saída. Confira os dados antes de concluir a auditoria.\n\n' + finalContent;
     }
-    const ok = Boolean(finalContent && finalContent.trim());
-    const responseText = ok
+    const ok = !auditError && Boolean(finalContent?.trim());
+    const responseText = finalContent?.trim()
       ? finalContent.trim()
       : `⚠️ Não foi possível sintetizar a resposta com os dados consultados. Por favor, tente novamente.`;
 
@@ -792,7 +814,7 @@ export async function executeAgentChat(options) {
       structuredCount: structuredResults.length,
       iterations: iterationCount,
       ok,
-      ...(ok ? {} : { error: 'empty_final_content' }),
+      ...(ok ? {} : { error: auditError || 'empty_final_content' }),
       executionTrace,
     }));
 
@@ -819,7 +841,7 @@ export async function executeAgentChat(options) {
       executionTrace,
       brainProfileUsed: effectiveAgent.brainProfile || 'equilibrado',
       results: structuredResults,
-      error: ok ? undefined : 'empty_final_content',
+      error: ok ? undefined : auditError || 'empty_final_content',
     };
   } catch (err) {
     console.log('[AgentEngine OpenRouter Exception]', JSON.stringify({

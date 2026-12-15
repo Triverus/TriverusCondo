@@ -1,3 +1,4 @@
+import { assistantText } from './openrouterText.js';
 import { loadEnv } from 'vite';
 
 export const OPENROUTER_BASE_URL = 'https://openrouter.ai/api/v1';
@@ -1465,7 +1466,7 @@ export async function createOpenRouterChatCompletion(
 
     const firstChoice = Array.isArray(data?.choices) ? data.choices[0] : null;
     const message = firstChoice?.message || {};
-    const content = typeof message.content === 'string' ? message.content : '';
+    const content = assistantText(message.content);
     const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
 
     const usage: OpenRouterUsageInfo | null =

@@ -503,6 +503,50 @@ describe('Triverus — OpenRouter Exclusive Universal Agent Engine Tests', () =>
     assert.ok(capturedSystem.includes('DIRETRIZ DE AUDITORIA DOCUMENTAL VIA OPENROUTER'));
   });
 
+  test('Auditoria de planilha preserva rascunho, bloqueia citação falsa e lê blocos públicos', async t => {
+    process.env.OPENROUTER_API_KEY = 'sk-or-v1-test-mock-key';
+    registerOpenRouterModelsForTesting([makeTestModel()]);
+    t.mock.method(ToolRegistry, 'executeTool', async () => ({
+      ok: true, paginas_contexto: [{documento_id:'x', arquivo:'teste.xlsx', pagina:3, texto:'D63: 20'}],
+    }));
+    async function simulate(outputs) {
+      let calls = 0;
+      globalThis.fetch = async () => {
+        const message = calls++ === 0 ? {content:null, tool_calls:[{id:'a', type:'function',
+          function:{name:'search_document_content',arguments:'{"query":"totais"}'}}]} : {content:outputs.shift()};
+        return Response.json({model:'openai/gpt-4o-mini', choices:[{message:{role:'assistant', ...message}}]});
+      };
+      const result = await executeAgentChat({
+        agent:{id:'a', name:'Auditoria', role:'Auditor', prompt:'Audite.', brainProfile:'equilibrado',
+          modelId:'openai/gpt-4o-mini', capabilities:{auditoria:true}},
+        skipLiveCatalogSync:true, clientContext:{mode:'auditoria',verifiedByServer:true,condoId:'c',category:'orcamento'},
+        toolContext:{userId:'u',isActive:true,isAdmin:true},
+        messages:[{role:'user',content:'1. Totais\n2. Cota'}],
+      });
+      return {result,calls};
+    }
+    const draft = '1. Totais D63 = 20 [[E1]]';
+    const bad = 'D63 = 40 [[E99]]';
+    for (const revision of [bad, null]) {
+      const {result,calls} = await simulate([draft,revision]);
+      assert.equal(result.error,'audit_review_incomplete');
+      assert.match(result.text,/D63 = 20 \(teste.xlsx, Aba 3\)/);
+      assert.doesNotMatch(result.text,/40|E99/);
+      assert.equal(calls,3);
+    }
+    const blocked = await simulate([bad,bad]);
+    assert.equal(blocked.result.ok,false);
+    assert.equal(blocked.result.error,'audit_citation_invalid');
+    assert.doesNotMatch(blocked.result.text,/40|E99/);
+    const empty = await simulate([null,null]);
+    assert.equal(empty.result.error,'empty_final_content');
+    const valid = await simulate([null,[{type:'reasoning',text:'interno'},{type:'text',text:draft},
+      {type:'text',text:'\n2. Cota pendente.'}]]);
+    assert.equal(valid.result.ok,true);
+    assert.doesNotMatch(valid.result.text,/interno/);
+    assert.match(valid.result.text,/Cota pendente/);
+  });
+
   test('7. Modelos gratuitos (:free) seguem as mesmas regras de ZDR, elegibilidade e tools sem atalhos', async () => {
     process.env.OPENROUTER_API_KEY = 'sk-or-v1-test-mock-key';
     registerOpenRouterModelsForTesting([
