@@ -187,6 +187,7 @@ export interface OpenRouterChatOptions {
   messages: OpenRouterChatMessage[];
   temperature?: number;
   max_tokens?: number;
+  lowReasoning?: boolean;
   top_p?: number;
   tools?: Array<Record<string, unknown>>;
   tool_choice?: unknown;
@@ -1400,6 +1401,7 @@ export async function createOpenRouterChatCompletion(
     provider: enforcedProvider,
   };
 
+  if (options?.lowReasoning === true) payload.reasoning = { effort: 'low' };
   if (typeof options.temperature === 'number') payload.temperature = options.temperature;
   if (typeof options.max_tokens === 'number') payload.max_tokens = options.max_tokens;
   if (typeof options.top_p === 'number') payload.top_p = options.top_p;

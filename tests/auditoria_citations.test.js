@@ -53,3 +53,15 @@ test('Duas seções da mesma página podem ter itens com numeração repetida',(
   assert.equal(registry.check('Taxa de 10% [[E2]]').ok,false);
   assert.match(registry.check('Taxa de 10% [[E3]]').text,/item 4/);
 });
+
+test('Tabelas de planilha usam referências curtas e legenda por aba, sem aceitar fontes inventadas', () => {
+  const registry = createCitationRegistry();
+  registry.attach('search_document_content', {ok:true,paginas_contexto:[3,4].map(pagina =>
+    ({documento_id:'x', arquivo:'Orçamento.xlsx', pagina, texto:'G1: 10'}))});
+  const response = registry.check('| A | 10 [[E1]] |\n| B | 10 [[E1]] |\n| C | 10 [[E2]] |');
+  assert.equal(response.ok,true);
+  assert.equal(response.text.match(/Orçamento.xlsx, Aba 3/g).length,1);
+  assert.match(response.text,/〔E2〕 Orçamento.xlsx, Aba 4/);
+  assert.equal(registry.check('| A | [[E3]] |').ok,false);
+  assert.equal(registry.check('| 〔E9〕 | [[E1]] |').ok,false);
+});

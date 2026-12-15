@@ -547,6 +547,32 @@ describe('Triverus — OpenRouter Exclusive Universal Agent Engine Tests', () =>
     assert.match(valid.result.text,/Cota pendente/);
   });
 
+  test('Haiku na auditoria respeita o catálogo e não repete síntese após limite de saída', async () => {
+    process.env.OPENROUTER_API_KEY = 'sk-or-v1-test-mock-key';
+    const id = 'anthropic/claude-haiku-5.5';
+    for (const [cap, thinking, expected] of [[10000,true,6144],[3000,false,3000]]) {
+      registerOpenRouterModelsForTesting([makeTestModel({id,maxOutputTokens:cap,supportsThinking:thinking,
+        supportedParameters:thinking ? ['tools','reasoning'] : ['tools']})]);
+      const calls = [];
+      globalThis.fetch = async (_, init) => {
+        calls.push(JSON.parse(init.body));
+        return Response.json({model:id,choices:[{finish_reason:'length',message:{role:'assistant',content:null}}]});
+      };
+      const result = await executeAgentChat({
+        agent:{id:'a', name:'Auditoria', role:'Auditor', prompt:'Audite.', brainProfile:'equilibrado',
+          modelId:id, capabilities:{auditoria:true}},
+        skipLiveCatalogSync:true, clientContext:{mode:'auditoria',verifiedByServer:true,condoId:'c',category:'orcamento'},
+        toolContext:{userId:'u',isActive:true,isAdmin:true},
+        messages:[{role:'user',content:'Confira os totais.'}],
+      });
+      assert.equal(calls.length,1);
+      assert.equal(calls[0].max_tokens,expected);
+      assert.deepEqual(calls[0].reasoning,thinking ? {effort:'low'} : undefined);
+      assert.equal(result.error,'audit_output_limit');
+      assert.equal(result.ok,false);
+    }
+  });
+
   test('7. Modelos gratuitos (:free) seguem as mesmas regras de ZDR, elegibilidade e tools sem atalhos', async () => {
     process.env.OPENROUTER_API_KEY = 'sk-or-v1-test-mock-key';
     registerOpenRouterModelsForTesting([

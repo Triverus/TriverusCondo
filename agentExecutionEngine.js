@@ -518,6 +518,11 @@ export async function executeAgentChat(options) {
 
   const temperatureToSend = capability?.supportsTemperature === false ? undefined : 0.3;
 
+  const haikuAudit = Boolean(citations && modelInfo.canonicalModel === 'anthropic/claude-haiku-5.5');
+  const haikuLimit = Math.min(6144, capability?.maxOutputTokens || 6144);
+  const haikuOptions = haikuAudit && capability?.supportsThinking &&
+    capability.supportedParameters?.includes('reasoning') ? { lowReasoning: true } : {};
+  let outputLimitReached = false;
   let iterationCount = 0;
   const MAX_ITERATIONS = 5;
   let reviewed = false;
@@ -549,7 +554,8 @@ export async function executeAgentChat(options) {
       const orRes = await createOpenRouterChatCompletion({
         model: modelInfo.canonicalModel,
         messages: [...conversationMessages],
-        max_tokens: citations && modelInfo.canonicalModel.startsWith('anthropic/')
+        ...haikuOptions,
+        max_tokens: haikuAudit ? haikuLimit : citations && modelInfo.canonicalModel.startsWith('anthropic/')
           ? Math.max(brainParams.maxOutputTokens, 4096) : brainParams.maxOutputTokens,
         temperature: temperatureToSend,
         tools: reviewed ? undefined : toolsPayload,
@@ -584,6 +590,13 @@ export async function executeAgentChat(options) {
         };
       }
 
+      // A truncated tool request may contain incomplete arguments. Never execute
+      // it or pay for another synthesis after the provider exhausted the limit.
+      if (citations && ['length', 'max_tokens'].includes(orRes.finishReason || '')) {
+        outputLimitReached = true;
+        finalContent = checkedDraft || orRes.toolCalls?.length ? null : orRes.content || null;
+        break;
+      }
       const toolCalls = orRes.toolCalls || [];
       const traceStep = {
         iteration: iterationCount,
@@ -717,7 +730,7 @@ export async function executeAgentChat(options) {
       }
     }
 
-    if (!finalContent?.trim() && !checkedDraft) {
+    if (!finalContent?.trim() && !checkedDraft && !outputLimitReached) {
       const synthMessages = [
         ...conversationMessages,
         {
@@ -729,7 +742,8 @@ export async function executeAgentChat(options) {
       const synthRes = await createOpenRouterChatCompletion({
         model: modelInfo.canonicalModel,
         messages: synthMessages,
-        max_tokens: citations ? Math.max(brainParams.maxOutputTokens, 4096) : brainParams.maxOutputTokens,
+        ...haikuOptions,
+        max_tokens: haikuAudit ? haikuLimit : citations ? Math.max(brainParams.maxOutputTokens, 4096) : brainParams.maxOutputTokens,
         temperature: temperatureToSend,
         user: activeToolContext.userId,
         privacy: privacyContext,
@@ -764,8 +778,9 @@ export async function executeAgentChat(options) {
         finalContent = '⚠️ Revisão inconclusiva. Segue a resposta preliminar. Confira os pontos pendentes.\n\n' + draft.text;
         auditError = 'audit_review_incomplete';
       } else if (!validation) {
-        auditError = 'empty_final_content';
-        finalContent = ['length', 'max_tokens'].includes(finalResponseMeta?.finishReason || '')
+        const limited = ['length', 'max_tokens'].includes(finalResponseMeta?.finishReason || '');
+        auditError = limited ? 'audit_output_limit' : 'empty_final_content';
+        finalContent = limited
           ? '⚠️ O modelo atingiu o limite de saída sem entregar texto utilizável.'
           : '⚠️ O modelo não entregou texto utilizável na síntese. A análise ficou pendente.';
       } else if (!validation.ok) {

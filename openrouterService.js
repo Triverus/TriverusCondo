@@ -1096,6 +1096,7 @@ export async function createOpenRouterChatCompletion(options) {
     provider: enforcedProvider,
   };
 
+  if (options?.lowReasoning === true) payload.reasoning = { effort: 'low' };
   if (typeof options?.temperature === 'number') payload.temperature = options.temperature;
   if (typeof options?.max_tokens === 'number') payload.max_tokens = options.max_tokens;
   if (typeof options?.top_p === 'number') payload.top_p = options.top_p;

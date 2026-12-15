@@ -98,21 +98,28 @@ export function createCitationRegistry() {
     const text = String(draft || '');
     const used = new Map();
     let invalid = false;
+    const tableSources = new Map();
     const rendered = text.replace(marker, (_, id, offset) => {
       const ref = refs.get(id);
       if (!ref || wrongRate(text, offset, ref)) { invalid = true; return ''; }
       used.set(ref.doc, ref.file);
       const unit = /\.xlsx$/i.test(ref.file) ? 'Aba' : 'Página';
+      const line = text.slice(text.lastIndexOf('\n', offset) + 1, offset);
+      if (unit === 'Aba' && /^\s*\|/.test(line)) {
+        tableSources.set(id, ref.file + ', Aba ' + ref.page);
+        return '〔E' + id + '〕';
+      }
       return '(' + ref.file + ', ' + unit + ' ' + ref.page + (ref.item ? ', item ' + ref.item : '') + ')';
     });
     const rest = text.replace(marker, '').replace(/[*_`]/g, '');
-    const manual = rawRef.test(rest) || /\[\[E/i.test(rest) || (refs.size > 0 && /\.(?:pdf|xlsx)\b/i.test(rest));
+    const manual = /〔E\d+〕/i.test(rest) || rawRef.test(rest) || /\[\[E/i.test(rest) || (refs.size > 0 && /\.(?:pdf|xlsx)\b/i.test(rest));
     const missing = refs.size && !used.size;
     if (invalid || manual || missing) {
       const reason = invalid ? 'marcador inválido ou incompatível' : manual ? 'referência manual' : 'marcador ausente';
       return { ok: false, reason, text: '⚠️ Referências não validadas (' + reason + '). A conclusão ficou pendente de conferência no documento original.' };
     }
-    return { ok: true, text: rendered };
+    const legend = [...tableSources].map(([id, source]) => '〔E' + id + '〕 ' + source);
+    return { ok: true, text: legend.length ? rendered + '\n\n**Fontes das tabelas**\n\n' + legend.join('\n\n') : rendered };
   }
   function revisionHint(issue) {
     if (issue.ok) return '';
