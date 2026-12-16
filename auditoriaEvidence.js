@@ -272,3 +272,29 @@ export function checkBudgetConclusion(question, answer, tools) {
   }
   return [...findings].join('\n\n');
 }
+
+export async function loadForecastChecks(db, scope, question) {
+  if (!db || !scope?.verifiedByServer || !/orcament/.test(normalize(scope.category)) ||
+      !/despes|orcament|subtot|arrecad/.test(normalize(question))) return [];
+  const documents = (scope.documents || []).filter(doc =>
+    doc.indexing_status === 'indexed' && /\.xlsx$/i.test(doc.drive_file_name));
+  if (!documents.length) return [];
+  const categories = [...new Set(documents.map(doc => doc.category))];
+  const {data, error, limited} = await loadScopedChunks(db, scope.condoId, categories, '', null, null);
+  if (error || limited) return [];
+  const pages = new Map();
+  for (const row of data) {
+    const doc = documents.find(d => d.id === row.document_id && d.drive_file_id === row.drive_file_id);
+    if (!doc) continue;
+    const key = JSON.stringify([doc.id, row.page_number]);
+    if (!pages.has(key)) pages.set(key,{documento_id:doc.id,arquivo:doc.drive_file_name,pagina:row.page_number,chunks:[]});
+    pages.get(key).chunks.push(row);
+  }
+  const result = [];
+  for (const {chunks,...page} of pages.values()) {
+    const texto = chunks.sort((a,b)=>a.chunk_index-b.chunk_index).map(c=>c.content).join('\n');
+    const check = reconcileForecast(texto);
+    if (check) result.push({...page,texto,check});
+  }
+  return result;
+}

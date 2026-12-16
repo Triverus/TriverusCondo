@@ -1,5 +1,5 @@
 import { createCitationRegistry, citationRules } from './auditoriaCitations.js';
-import { investigationRules, auditRevision, checkBudgetConclusion, consolidateAudit, missingSections } from './auditoriaEvidence.js';
+import { investigationRules, auditRevision, loadForecastChecks, checkBudgetConclusion, consolidateAudit, missingSections } from './auditoriaEvidence.js';
 import type { AgentSlotData, BrainProfile } from './src/types/agentBuilder.ts';
 import { ToolRegistry, type ToolContext } from './src/tools/registry.ts';
 import {
@@ -652,6 +652,16 @@ export async function executeAgentChat(options: ExecutionOptions): Promise<Execu
   };
 
   try {
+    if (citations) {
+      const checks = await loadForecastChecks(activeToolContext.scopedSupabase, options.clientContext, lastUserMsg);
+      if (checks.length) {
+        collectedToolResults.push({paginas_contexto: checks});
+        const evidence = citations.attach('search_document_content', {ok:true,paginas_contexto:
+          checks.map(({check, ...page}) => ({...page,texto:check}))});
+        conversationMessages.splice(1, 0, {role:'user',content:'Dados documentais conferidos pelo servidor para a pergunta atual: ' +
+          JSON.stringify(evidence.paginas_contexto)});
+      }
+    }
     while (iterationCount < MAX_ITERATIONS) {
       iterationCount++;
       const orRes = await createOpenRouterChatCompletion({
