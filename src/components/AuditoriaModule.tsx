@@ -1,3 +1,4 @@
+import { requestAuditChat } from './auditChatRequest.js';
 import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import { useCRM, type Lead } from '../lib/crmStore.tsx';
 import type { UserProfile } from '../App.tsx';
@@ -681,7 +682,14 @@ export default function AuditoriaModule({
     }
   }, []);
 
+  const activeChat = React.useRef<AbortController | null>(null);
+  useEffect(() => () => {
+    activeChat.current?.abort();
+    activeChat.current = null;
+  }, [currentCondoId]);
+
   useEffect(() => {
+    setIsSendingChatMessage(false);
     setChatMessagesByStage({});
     setChatInput('');
     if (currentCondoId) {
@@ -1242,11 +1250,11 @@ export default function AuditoriaModule({
   // Envio de mensagem para o assistente de IA no painel direito
   const handleSendChatMessage = async () => {
     const text = chatInput.trim();
-    if (!text || isSendingChatMessage || !selectedCondo) return;
+    if (!text || activeChat.current || isSendingChatMessage || !selectedCondo) return;
 
     const currentStageCategory = CANONICAL_CATEGORIES.find((c) => c.id === activeStageId);
     const stageName = currentStageCategory?.name || activeStageId;
-    const stageDocs = linkedDocuments[activeStageId] || [];
+
 
     const userMsg = {
       id: `usr_${Date.now()}`,
@@ -1281,85 +1289,41 @@ export default function AuditoriaModule({
     setChatInput('');
     setIsSendingChatMessage(true);
 
+    const controller = new AbortController();
+    activeChat.current = controller;
+    const timer = window.setTimeout(() => controller.abort(), 240000);
     try {
-      const { data: { session } } = await supabase.auth.getSession();
-      const token = session?.access_token;
-
-      const existingAnalysis = analysesMap[activeStageId]?.analysis;
-      const contextSummary = existingAnalysis
-        ? `Resumo da análise: ${existingAnalysis.executive_summary.summary}.`
-        : '';
-
-      const res = await fetch('/api/condo/chat', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      const reply = await requestAuditChat({
+        agentId: assignedAgent.id,
+        messages: [...(chatMessagesByStage[activeStageId] || []), userMsg]
+          .filter(m => m.role === 'user' || !m.content.startsWith('⚠'))
+          .slice(-10)
+          .map(({role, content}) => ({role, content})),
+        client_context: {
+          mode: 'auditoria',
+          condoId: selectedCondo.id,
+          category: activeStageId,
+          stage: stageName,
         },
-        body: JSON.stringify({
-          agentId: assignedAgent.id,
-          agent: {
-            id: assignedAgent.id,
-            name: assignedAgent.name,
-            role: assignedAgent.role,
-          },
-          messages: [
-            ...(chatMessagesByStage[activeStageId] || []).map((m) => ({
-              role: m.role,
-              content: m.content,
-            })),
-            { role: 'user', content: text },
-          ],
-          client_context: {
-            mode: 'auditoria',
-            condoId: selectedCondo.id,
-            condoName: selectedCondo.name,
-            category: activeStageId,
-            stage: stageName,
-            documentIds: stageDocs.map((d) => d.id),
-            driveFileIds: stageDocs.map((d) => d.drive_file_id),
-            documentsCount: stageDocs.length,
-            documentNames: stageDocs.map((d) => d.drive_file_name),
-            analysisContext: contextSummary,
-          },
-        }),
-      });
-
-      const data = await res.json().catch(() => null);
-      let replyContent = '';
-
-      if (data && (data.reply || data.text || data.message)) {
-        replyContent = data.reply || data.text || data.message;
-      } else {
-        replyContent = data?.error || '⚠️ Não foi possível obter uma resposta do agente da Auditoria neste momento.';
-      }
-
+      }, () => supabase.auth.getSession(), controller.signal);
+      if (activeChat.current !== controller) return;
       const assistantMsg = {
         id: `ast_${Date.now()}`,
         role: 'assistant' as const,
-        content: replyContent,
-        results: Array.isArray(data?.results) ? data.results : undefined,
+        content: reply.text,
+        results: reply.results,
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
       };
-
       setChatMessagesByStage((prev) => ({
         ...prev,
         [activeStageId]: [...(prev[activeStageId] || []), assistantMsg],
       }));
-    } catch (err) {
-      console.warn('[Auditoria Chat Error]', err);
-      const fallbackMsg = {
-        id: `ast_${Date.now()}`,
-        role: 'assistant' as const,
-        content: '⚠️ Falha de comunicação com o servidor ao consultar o agente da Auditoria. Tente novamente em instantes.',
-        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-      };
-      setChatMessagesByStage((prev) => ({
-        ...prev,
-        [activeStageId]: [...(prev[activeStageId] || []), fallbackMsg],
-      }));
     } finally {
-      setIsSendingChatMessage(false);
+      window.clearTimeout(timer);
+      if (activeChat.current === controller) {
+        activeChat.current = null;
+        setIsSendingChatMessage(false);
+      }
     }
   };
 

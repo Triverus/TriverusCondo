@@ -296,7 +296,7 @@ function sanitizeActionLink(actionLink, targetBaseUrl) {
 }
 
 app.get('/api/health', (req, res) => {
-  res.json({ status: 'ok', time: new Date().toISOString(), auditEvidenceVersion: 5 });
+  res.json({ status: 'ok', time: new Date().toISOString(), auditEvidenceVersion: 6 });
 });
 
 // Endpoint seguro para acionamento pontual via Cron externo (Hostinger / VPS)
@@ -4676,6 +4676,7 @@ app.delete('/api/agents/:id', async (req, res) => {
 
 async function handleAgentChat(req, res) {
   const requestId = `req_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+  res.set('X-Request-Id', requestId);
   const authHeader = req.headers.authorization;
   const token = authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
 
@@ -5089,9 +5090,7 @@ async function handleAgentChat(req, res) {
     content: typeof m.content === 'string' ? m.content : JSON.stringify(m.content),
   }));
 
-  const respond = comparisonResponse(res, Boolean(
-    verifiedAuditoriaContext && adminOpenRouterOverride && req.body?.comparison === true
-  ));
+  const respond = comparisonResponse(res, Boolean(verifiedAuditoriaContext));
 
   try {
     console.log('[AgentChat Trace Start]', JSON.stringify({
