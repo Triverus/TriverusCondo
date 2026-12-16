@@ -73,6 +73,31 @@ function sheetExcerpt(text, hits, budget) {
   return [...selected].sort((a,b) => a-b).map(i => lines[i]).join('\n');
 }
 
+// Reconcile stored numeric subtotals only when the worksheet identifies the
+// forecast column and a single total. Missing or ambiguous inputs stay pending.
+export function reconcileForecast(text) {
+  const headers = [...text.matchAll(/\b([A-Z]+)\d+: PREVISÃO(?=\s*(?:\||\n|$))/g)];
+  if (headers.length !== 1) return '';
+  const column = headers[0][1];
+  const rows = [...text.matchAll(/\b[A-Z]+(\d+): (SUBTOTAL|TOTAL)(?=\s*(?:\||\n|$))/g)];
+  const subtotals = rows.filter(row => row[2] === 'SUBTOTAL');
+  const totals = rows.filter(row => row[2] === 'TOTAL');
+  if (!subtotals.length || totals.length !== 1) return '';
+  const read = row => {
+    const address = column + row[1];
+    const match = text.match(new RegExp('\\b' + address + ': (?:fórmula=[^|\\n]*\\s*\\|\\s*resultado armazenado=)?(-?\\d+(?:\\.\\d+)?)(?=\\s*(?:\\||\\n|$))'));
+    return match ? Number(match[1]) : NaN;
+  };
+  const sum = subtotals.reduce((value,row) => value + read(row),0);
+  const target = read(totals[0]);
+  if (!Number.isFinite(sum) || !Number.isFinite(target)) return '';
+  const money = value => value.toLocaleString('pt-BR',{minimumFractionDigits:2,maximumFractionDigits:2});
+  return 'Conferência calculada pela Triverus com os valores armazenados. Subtotais da previsão (' +
+    subtotals.map(row => column + row[1]).join(', ') + ') = R$ ' + money(sum) +
+    '. Total registrado em ' + column + totals[0][1] + ' = R$ ' + money(target) +
+    '. Diferença (soma menos total registrado) = R$ ' + money(sum-target) + '.';
+}
+
 // Give each matching file a turn before expanding nearby pages of one file.
 export function evidenceWindow(rows, matches, offset, limit, limited = false) {
   const start = Math.max(0, Math.trunc(Number(offset) || 0));
@@ -118,6 +143,8 @@ export function evidenceWindow(rows, matches, offset, limit, limited = false) {
         if (!text) continue;
       }
       if (budget < text.length || context.length >= 8) { clipped = true; continue; }
+      const reconciliation = !partial && /\.xlsx$/i.test(hit.nome_arquivo) ? reconcileForecast(text) : '';
+      if (reconciliation) text += '\n' + reconciliation;
       context.push({ documento_id: hit.documento_id, arquivo: hit.nome_arquivo, pagina: n, texto: text, ...(partial ? { recorte_parcial: true } : {}) });
       budget -= text.length;
     }
@@ -181,6 +208,15 @@ export function auditRevision(question, draft, tools, citationIssue) {
   const budgetChecks = [];
   if (/orcament|rateio|cota condominial/.test(normalize(question))) {
     const answer = normalize(draft);
+    if (/despesas|divergencias|audite|auditoria completa/.test(normalize(question))) {
+      for (const page of tools.flatMap(result => result.paginas_contexto || [])) {
+        const check = page.recorte_parcial ? '' : reconcileForecast(page.texto || '');
+        if (check && [...check.matchAll(/R\$ ([\d.,]+)/g)].some(m => !answer.includes(m[1]))) {
+          budgetChecks.push(check + ' Apresente a reconciliação na resposta com a fonte correspondente.');
+          break;
+        }
+      }
+    }
     const monthly = new Set();
     const yearly = new Set();
     for (const line of answer.split('\n')) {
