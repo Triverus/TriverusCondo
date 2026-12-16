@@ -1,5 +1,5 @@
 import { createCitationRegistry, citationRules } from './auditoriaCitations.js';
-import { investigationRules, auditRevision, consolidateAudit, missingSections } from './auditoriaEvidence.js';
+import { investigationRules, auditRevision, checkBudgetConclusion, consolidateAudit, missingSections } from './auditoriaEvidence.js';
 import { ToolRegistry } from './src/tools/registry.js';
 import {
   resolveModelCapability,
@@ -802,6 +802,13 @@ export async function executeAgentChat(options) {
     }
     if (citations && !auditError && finalContent?.trim() && ['length', 'max_tokens'].includes(finalResponseMeta?.finishReason || '')) {
       finalContent = '⚠️ Resposta parcial. O modelo atingiu o limite de saída. Confira os dados antes de concluir a auditoria.\n\n' + finalContent;
+    }
+    if (citations && !auditError && finalContent?.trim()) {
+      const correction = checkBudgetConclusion(lastUserMsg, finalContent, collectedToolResults);
+      if (correction) {
+        auditError = 'budget_conclusion_incomplete';
+        finalContent = '⚠️ Auditoria parcial. A conclusão do agente requer revisão.\n\n' + correction;
+      }
     }
     const ok = !auditError && Boolean(finalContent?.trim());
     const responseText = finalContent?.trim()

@@ -244,3 +244,31 @@ export function auditRevision(question, draft, tools, citationIssue) {
   ].filter(Boolean);
   return cues.length ? [consolidateAudit, ...cues].join(' ') : '';
 }
+
+export function checkBudgetConclusion(question, answer, tools) {
+  const request = normalize(question);
+  if (!/orcament/.test(request) || !/audite|auditoria|soma das categorias|total.*despesas/.test(request)) return '';
+  const sheets = tools.flatMap(result => [
+    ...(result.paginas_contexto || []),
+    {arquivo:result.nome_arquivo, pagina:result.pagina, texto:result.conteudo_pagina}
+  ]).filter(page => /\.xlsx$/i.test(page.arquivo) && page.texto && !page.recorte_parcial);
+  const findings = new Set();
+  for (const sheet of sheets) {
+    const source = ' (' + sheet.arquivo + ', aba ' + sheet.pagina + ')';
+    const check = reconcileForecast(sheet.texto);
+    if (check && [...check.matchAll(/R\$ ([\d.,]+)/g)].some(m => !answer.includes(m[1]))) findings.add(check + source);
+    const cells = sheet.texto;
+    // Trace a mislabeled deficit to its expense row in the same sheet.
+    for (const match of cells.matchAll(/\b([A-Z]+)(\d+): (?:MÉDIA )?DÉFICIT MENSAL\s*\|\s*([A-Z]+\2): fórmula=([A-Z]+)(\d+)\s*\|\s*resultado armazenado=([\d.]+)/gi)) {
+      const [, , , address, column, row, value] = match;
+      if (!new RegExp('\\b[A-Z]+' + row + ': DESPESAS\\s*\\|','i').test(cells)) continue;
+      const amount = Number(value).toLocaleString('pt-BR',{minimumFractionDigits:2,maximumFractionDigits:2});
+      if (answer.split(/[\n]/).some(line => normalize(line).includes('deficit') && line.includes(amount) &&
+          !/nao (?:e|representa|comprova|constitui)|rotulo|rotulada/.test(normalize(line)))) {
+        findings.add(address + ' referencia ' + column + row + ', na linha DESPESAS. Os R$ ' + amount +
+          ' correspondem às despesas. A apuração de déficit exige confrontar receitas e despesas do mesmo período.' + source);
+      }
+    }
+  }
+  return [...findings].join('\n\n');
+}

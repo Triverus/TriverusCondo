@@ -296,7 +296,7 @@ function sanitizeActionLink(actionLink, targetBaseUrl) {
 }
 
 app.get('/api/health', (req, res) => {
-  res.json({ status: 'ok', time: new Date().toISOString(), auditEvidenceVersion: 6 });
+  res.json({ status: 'ok', time: new Date().toISOString(), auditEvidenceVersion: 7 });
 });
 
 // Endpoint seguro para acionamento pontual via Cron externo (Hostinger / VPS)
