@@ -592,7 +592,7 @@ export async function executeAgentChat(options: ExecutionOptions): Promise<Execu
 
   const capability = modelInfo.capability;
 
-  const citations = isVerifiedAuditoriaScope ? createCitationRegistry() : null;
+  const citations = isVerifiedAuditoriaScope ? createCitationRegistry(options.clientContext.documents) : null;
   let requestedSources = false;
   const auditoriaPromptExtension = agentCapabilities.auditoria
     ? `\n\nDIRETRIZ DE AUDITORIA DOCUMENTAL VIA OPENROUTER:\n- Priorize ferramentas de busca indexada (search_document_content, read_document_section, search_auditoria_documentos, search_auditoria_memorias, read_auditoria_documento) citando pelos marcadores originais quando disponíveis.\n- Nunca tente habilitar ou invocar plugins externos de OCR/PDF na OpenRouter.`
