@@ -256,7 +256,18 @@ export function checkBudgetConclusion(question, answer, tools) {
   for (const sheet of sheets) {
     const source = ' (' + sheet.arquivo + ', aba ' + sheet.pagina + ')';
     const check = reconcileForecast(sheet.texto);
-    if (check && [...check.matchAll(/R\$ ([\d.,]+)/g)].some(m => !answer.includes(m[1]))) findings.add(check + source);
+    if (check) {
+      // Accept BRL with or without thousands separators, comparing whole signed amounts.
+      const amounts = new Set([...answer.matchAll(/(?<![\d.,])[-−]?\d+(?:\.\d{3})*,\d{2}(?!\d)/g)]
+        .map(match => match[0].replaceAll('.', '').replace('−', '-')));
+      const labels = ['soma dos subtotais', 'total registrado', 'diferença'];
+      const missing = [...check.matchAll(/R\$ (-?[\d.,]+\d)/g)]
+        .flatMap(([formatted, value], index) => amounts.has(value.replaceAll('.', ''))
+          ? [] : [labels[index] + ' de ' + formatted]);
+      if (missing.length) findings.add('A resposta do agente omitiu ou informou outro valor para ' +
+        missing.join(', ') + '. ' + check + source +
+        ' A diferença mede a divergência entre as células. Para concluir sobre déficit, confira as receitas e despesas do mesmo período.');
+    }
     const cells = sheet.texto;
     // Trace a mislabeled deficit to its expense row in the same sheet.
     for (const match of cells.matchAll(/\b([A-Z]+)(\d+): (?:MÉDIA )?DÉFICIT MENSAL\s*\|\s*([A-Z]+\2): fórmula=([A-Z]+)(\d+)\s*\|\s*resultado armazenado=([\d.]+)/gi)) {
