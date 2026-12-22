@@ -221,13 +221,13 @@ RESTRIÇÃO DE CRM (CAPACIDADE DESATIVADA):
     const docsSummary =
       docsList.length > 0
         ? docsList
-            .slice(0, 25)
+            .slice(0, clientContext.category ? 25 : 60)
             .map((d) => {
               const st = d.indexing_status || 'sem_registro_indexacao';
               const hasRecord = d.has_status_record === true || (d.has_status_record !== false && st !== 'sem_registro_indexacao');
               const directAvail = d.direct_read_available !== false && st !== 'sem_camada_texto' && st !== 'tamanho_excedido' && st !== 'nao_indexavel';
               const indexAvail = Boolean(d.indexed_search_available ?? (st === 'indexed' && Number(d.total_chunks || 0) > 0));
-              return `  * ${d.drive_file_name || 'Documento'} (document_id: ${d.id || 'N/A'}, drive_file_id: ${d.drive_file_id || 'N/A'}, status_indexacao: ${st}, registro_fila_status: ${hasRecord ? 'sim' : 'nao'}, busca_indexada: ${indexAvail ? 'disponivel' : 'indisponivel'}, leitura_direta_pdf: ${directAvail ? 'disponivel' : 'indisponivel'}${d.total_pages ? `, paginas: ${d.total_pages}` : ''}${d.total_chunks ? `, trechos: ${d.total_chunks}` : ''}${d.last_error ? `, detalhe: ${d.last_error}` : ''})`;
+              return `  * ${d.drive_file_name || 'Documento'} (document_id: ${d.id || 'N/A'}, drive_file_id: ${d.drive_file_id || 'N/A'}, categoria: ${d.category || 'não informada'}, status_indexacao: ${st}, registro_fila_status: ${hasRecord ? 'sim' : 'nao'}, busca_indexada: ${indexAvail ? 'disponivel' : 'indisponivel'}, leitura_direta_pdf: ${directAvail ? 'disponivel' : 'indisponivel'}${d.total_pages ? `, paginas: ${d.total_pages}` : ''}${d.total_chunks ? `, trechos: ${d.total_chunks}` : ''}${d.last_error ? `, detalhe: ${d.last_error}` : ''})`;
             })
             .join('\n')
         : '  * Nenhum documento PDF vinculado nesta categoria para este condomínio.';
@@ -236,12 +236,13 @@ RESTRIÇÃO DE CRM (CAPACIDADE DESATIVADA):
 
 CONTEXTO ATIVO DA AUDITORIA DOCUMENTAL (VERIFICADO PELO SERVIDOR):
 - Condomínio Selecionado: ${clientContext.condoName || 'Condomínio'} (condoId: ${clientContext.condoId})
-- Etapa / Categoria Selecionada: ${stageLabel} (category: ${clientContext.category || ''})
-- Estado Geral dos Documentos na Etapa: ${clientContext.auditoriaSummaryState || (docsList.length > 0 ? 'linked_documents_present' : 'no_documents')}
-- Documentos Vinculados nesta Etapa (${docsList.length}):
+- Escopo: ${stageLabel}${clientContext.category ? ' (category: ' + clientContext.category + ')' : ' — todas as categorias documentais vinculadas'}
+- Estado Geral dos Documentos no Escopo: ${clientContext.auditoriaSummaryState || (docsList.length > 0 ? 'linked_documents_present' : 'no_documents')}
+- Documentos Vinculados no Escopo (${docsList.length}):
 ${docsSummary}
+${docsList.length > (clientContext.category ? 25 : 60) ? 'Inventário acima resumido. Consulte search_auditoria_documentos para localizar os demais arquivos.' : ''}
 - REGRAS ESTRITAS DE ESCOPO E HONESTIDADE DOCUMENTAL:
-  * Limite TODAS as suas consultas exclusivamente ao condomínio "${clientContext.condoId}" e à categoria "${clientContext.category || ''}". Nunca misture dados de outros condomínios ou categorias.
+  * Limite TODAS as suas consultas exclusivamente ao condomínio "${clientContext.condoId}". ${clientContext.category ? 'Limite também à categoria "' + clientContext.category + '". Nunca misture categorias.' : 'Cruze as categorias necessárias deste condomínio; use a categoria apenas como filtro opcional, liste os documentos pertinentes e cite cada fonte. Não confunda pesquisa parcial com auditoria integral.'} Nunca misture dados de outros condomínios.
   * DISTINÇÃO OBRIGATÓRIA DE STATUS (NUNCA PRESUMIR "pending"):
     - "sem_registro_indexacao": documento vinculado ao condomínio, porém SEM registro em auditoria_documentos_status e com zero trechos no índice. NUNCA diga que esse documento tem status "pending" no banco.
     - "pending": documento efetivamente enfileirado em auditoria_documentos_status aguardando processamento do worker.
@@ -485,8 +486,8 @@ export async function executeAgentChat(options) {
       ? String(options.clientContext.condoId)
       : toolContext?.scopedCondoId,
     scopedCategory:
-      isVerifiedAuditoriaScope && options.clientContext?.category
-        ? String(options.clientContext.category)
+      isVerifiedAuditoriaScope
+        ? (options.clientContext?.category || undefined)
         : toolContext?.scopedCategory,
   };
 

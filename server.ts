@@ -5288,6 +5288,7 @@ async function handleAgentChat(req: express.Request, res: express.Response) {
 
     const requestedCondoId = String(client_context?.condoId || '').trim();
     const requestedCategory = String(client_context?.category || '').trim();
+    const isCondoWideAudit = requestedCategory === 'auditoria_geral';
     if (!requestedCondoId || !requestedCategory) {
       return res.status(400).json({
         ok: false,
@@ -5400,7 +5401,7 @@ async function handleAgentChat(req: express.Request, res: express.Response) {
         });
       }
       const categoryDocs = (Array.isArray(rawDocs) ? rawDocs : []).filter((d: any) =>
-        categoriesMatch(d.category, requestedCategory)
+        isCondoWideAudit || categoriesMatch(d.category, requestedCategory)
       );
 
       const { data: rawStatuses, error: statusErr } = await authReadClient
@@ -5417,12 +5418,14 @@ async function handleAgentChat(req: express.Request, res: express.Response) {
         });
       }
       const statusByDriveId = new Map<string, any>();
+      const statusByDocumentId = new Map<string, any>();
       for (const st of Array.isArray(rawStatuses) ? rawStatuses : []) {
         if (st?.drive_file_id) statusByDriveId.set(String(st.drive_file_id), st);
+        if (st?.document_id) statusByDocumentId.set(String(st.document_id), st);
       }
 
       verifiedAuditDocs = categoryDocs.map((d: any) => {
-        const st = statusByDriveId.get(String(d.drive_file_id));
+        const st = statusByDocumentId.get(String(d.id)) || (!isCondoWideAudit ? statusByDriveId.get(String(d.drive_file_id)) : undefined);
         return {
           id: d.id,
           drive_file_id: d.drive_file_id,
@@ -5455,9 +5458,9 @@ async function handleAgentChat(req: express.Request, res: express.Response) {
       requestId,
       condoId: condoRow.id,
       condoName: condoRow.name,
-      category: requestedCategory,
-      categoryLabel: categoryAssignment.categoryLabel || client_context?.stage || requestedCategory,
-      stage: client_context?.stage || requestedCategory,
+      category: isCondoWideAudit ? '' : requestedCategory,
+      categoryLabel: isCondoWideAudit ? 'Auditoria geral do condomínio' : categoryAssignment.categoryLabel || client_context?.stage || requestedCategory,
+      stage: isCondoWideAudit ? 'Auditoria geral do condomínio' : client_context?.stage || requestedCategory,
       auditoriaSummaryState,
       documents: verifiedAuditDocs,
     };
@@ -5507,6 +5510,13 @@ async function handleAgentChat(req: express.Request, res: express.Response) {
   // Consulta autoritativa das capacidades persistidas pelo agent_id (nunca confia em flags enviadas pelo frontend)
   if (activeAgent?.id) {
     activeAgent.capabilities = await getAgentCapabilities(activeAgent.id, authReadClient);
+    // The general audit channel is documentary only; CRM queries belong in the CRM chat.
+    if (verifiedAuditoriaContext && !verifiedAuditoriaContext.category) {
+      if (!activeAgent.capabilities?.auditoria) {
+        return res.status(403).json({ ok: false, success: false, error_type: 'capability_disabled', message: 'O agente atribuído à auditoria geral precisa ter a capacidade Auditoria habilitada.' });
+      }
+      activeAgent.capabilities = { ...activeAgent.capabilities, crm: false };
+    }
   }
 
   const adminOpenRouterOverride =

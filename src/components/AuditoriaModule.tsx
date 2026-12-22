@@ -505,9 +505,9 @@ export default function AuditoriaModule({
     return () => unsubscribe();
   }, []);
 
-  const assignedAgentForActiveStage = useMemo(() => {
-    return getAssignedAgentForCategory(activeStageId);
-  }, [activeStageId, savedAgents, agentAssignments]);
+  const assignedAgentForAudit = useMemo(() => {
+    return getAssignedAgentForCategory('auditoria_geral');
+  }, [savedAgents, agentAssignments]);
 
   // Estados das Memórias Personalizadas (Fase 2 + Evolução)
   const [memoriesList, setMemoriesList] = useState<AuditoriaMemory[]>([]);
@@ -601,8 +601,13 @@ export default function AuditoriaModule({
     return leads.find((l) => l.id === currentCondoId) || null;
   }, [currentCondoId, leads]);
 
+  // Ignore responses that arrive after navigation to a different condo.
+  const activeCondoRef = React.useRef(currentCondoId);
+  activeCondoRef.current = currentCondoId;
+
   // Carregar documentos vinculados quando abrir a tela do condomínio
   const loadLinkedDocuments = useCallback(async (condoId: string) => {
+    if (activeCondoRef.current !== condoId) return;
     try {
       setIsLoadingDocuments(true);
       const { data: { session } } = await supabase.auth.getSession();
@@ -612,6 +617,7 @@ export default function AuditoriaModule({
       });
       if (res.ok) {
         const data = await res.json();
+        if (activeCondoRef.current !== condoId) return;
         const map: Record<string, LinkedDocument[]> = {};
         const unmapped: LinkedDocument[] = [];
         (data.documents || []).forEach((d: LinkedDocument) => {
@@ -646,6 +652,7 @@ export default function AuditoriaModule({
         });
         if (foldersRes.ok) {
           const fData = await foldersRes.json();
+          if (activeCondoRef.current !== condoId) return;
           const fMap: Record<string, FolderLink> = {};
           (fData.folder_links || fData.folders || []).forEach((f: FolderLink) => {
             fMap[f.category] = f;
@@ -658,12 +665,13 @@ export default function AuditoriaModule({
     } catch (err) {
       console.warn('[Auditoria] Falha ao carregar documentos do condomínio:', err);
     } finally {
-      setIsLoadingDocuments(false);
+      if (activeCondoRef.current === condoId) setIsLoadingDocuments(false);
     }
   }, []);
 
   // Carregar memórias personalizadas do condomínio (Fase 2)
   const loadMemories = useCallback(async (condoId: string) => {
+    if (activeCondoRef.current !== condoId) return;
     try {
       setIsLoadingMemories(true);
       const { data: { session } } = await supabase.auth.getSession();
@@ -673,12 +681,12 @@ export default function AuditoriaModule({
       });
       if (res.ok) {
         const data = await res.json();
-        setMemoriesList(data.memories || []);
+        if (activeCondoRef.current === condoId) setMemoriesList(data.memories || []);
       }
     } catch (err) {
       console.warn('[Auditoria] Falha ao carregar memórias do condomínio:', err);
     } finally {
-      setIsLoadingMemories(false);
+      if (activeCondoRef.current === condoId) setIsLoadingMemories(false);
     }
   }, []);
 
@@ -692,6 +700,11 @@ export default function AuditoriaModule({
     setIsSendingChatMessage(false);
     setChatMessagesByStage({});
     setChatInput('');
+    setLinkedDocuments({});
+    setOtherDocuments([]);
+    setFolderLinks({});
+    setMemoriesList([]);
+    setAnalysesMap({});
     if (currentCondoId) {
       setActiveRightTab('ia');
       setActiveStageId('convencao');
@@ -1252,8 +1265,8 @@ export default function AuditoriaModule({
     const text = chatInput.trim();
     if (!text || activeChat.current || isSendingChatMessage || !selectedCondo) return;
 
-    const currentStageCategory = CANONICAL_CATEGORIES.find((c) => c.id === activeStageId);
-    const stageName = currentStageCategory?.name || activeStageId;
+    const chatKey = selectedCondo.id;
+    const stageName = 'Auditoria geral do condomínio';
 
 
     const userMsg = {
@@ -1263,17 +1276,17 @@ export default function AuditoriaModule({
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
     };
 
-    const assignedAgent = getAssignedAgentForCategory(activeStageId);
+    const assignedAgent = getAssignedAgentForCategory('auditoria_geral');
     if (!assignedAgent) {
       setChatMessagesByStage((prev) => ({
         ...prev,
-        [activeStageId]: [
-          ...(prev[activeStageId] || []),
+        [chatKey]: [
+          ...(prev[chatKey] || []),
           userMsg,
           {
             id: `ast_${Date.now() + 1}`,
             role: 'assistant' as const,
-            content: `⚠️ Nenhum agente foi atribuído à etapa **${stageName}**. Solicite a um administrador que selecione um agente configurado para esta categoria.`,
+            content: `⚠️ Nenhum agente foi atribuído à auditoria geral. Solicite a um administrador que selecione um agente configurado para o chat do condomínio.`,
             timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
           },
         ],
@@ -1284,7 +1297,7 @@ export default function AuditoriaModule({
 
     setChatMessagesByStage((prev) => ({
       ...prev,
-      [activeStageId]: [...(prev[activeStageId] || []), userMsg],
+      [chatKey]: [...(prev[chatKey] || []), userMsg],
     }));
     setChatInput('');
     setIsSendingChatMessage(true);
@@ -1295,18 +1308,18 @@ export default function AuditoriaModule({
     try {
       const reply = await requestAuditChat({
         agentId: assignedAgent.id,
-        messages: [...(chatMessagesByStage[activeStageId] || []), userMsg]
+        messages: [...(chatMessagesByStage[chatKey] || []), userMsg]
           .filter(m => m.role === 'user' || !m.content.startsWith('⚠'))
           .slice(-10)
           .map(({role, content}) => ({role, content})),
         client_context: {
           mode: 'auditoria',
           condoId: selectedCondo.id,
-          category: activeStageId,
+          category: 'auditoria_geral',
           stage: stageName,
         },
       }, () => supabase.auth.getSession(), controller.signal);
-      if (activeChat.current !== controller) return;
+      if (activeChat.current !== controller || activeCondoRef.current !== chatKey) return;
       const assistantMsg = {
         id: `ast_${Date.now()}`,
         role: 'assistant' as const,
@@ -1316,7 +1329,7 @@ export default function AuditoriaModule({
       };
       setChatMessagesByStage((prev) => ({
         ...prev,
-        [activeStageId]: [...(prev[activeStageId] || []), assistantMsg],
+        [chatKey]: [...(prev[chatKey] || []), assistantMsg],
       }));
     } finally {
       window.clearTimeout(timer);
@@ -1582,6 +1595,7 @@ export default function AuditoriaModule({
 
         {selectedCondo ? (
           <AuditoriaPopup
+            key={selectedCondo.id}
             selectedCondo={selectedCondo}
             isFullscreen={isFullscreen}
             onToggleFullscreen={() => setIsFullscreen(!isFullscreen)}
@@ -1589,12 +1603,13 @@ export default function AuditoriaModule({
             activeStageId={activeStageId}
             onSelectStage={(id) => {
               setActiveStageId(id);
-              setActiveRightTab('ia');
+              setActiveRightTab('documentos');
               setIsPlusMenuOpen(false);
             }}
             activeRightTab={activeRightTab}
             onSelectRightTab={setActiveRightTab}
             linkedDocuments={linkedDocuments}
+            otherDocumentCount={otherDocuments.length}
             folderLinks={folderLinks}
             analysesMap={analysesMap}
             isLoadingDocuments={isLoadingDocuments}
@@ -1619,7 +1634,7 @@ export default function AuditoriaModule({
               setIsPlusMenuOpen(false);
               setIsAgentModalOpen(true);
             }}
-            assignedAgent={assignedAgentForActiveStage}
+            assignedAgent={assignedAgentForAudit}
             isAdmin={isAdmin}
             memoriesList={memoriesList}
             isLoadingMemories={isLoadingMemories}
@@ -1677,12 +1692,12 @@ export default function AuditoriaModule({
                   </div>
                   <div>
                     <h3 className="text-sm font-bold text-white">
-                      {isAdmin ? 'Escolher Agente de IA' : 'Agente Atribuído à Etapa'}
+                      {isAdmin ? 'Escolher Agente de IA' : 'Agente da Auditoria Geral'}
                     </h3>
                     <p className="text-[11px] text-slate-400">
                       {isAdmin
-                        ? 'Atribua um agente personalizado a esta etapa (salvo no banco de dados)'
-                        : 'Visualização somente leitura da atribuição oficial desta etapa'}
+                        ? 'Atribua o agente global do chat de auditoria (todos os condomínios autorizados)'
+                        : 'Visualização da atribuição oficial da auditoria geral'}
                     </p>
                   </div>
                 </div>
@@ -1696,7 +1711,7 @@ export default function AuditoriaModule({
               </div>
 
               {(() => {
-                const currentAssigned = assignedAgentForActiveStage;
+                const currentAssigned = assignedAgentForAudit;
 
                 if (!isAdmin) {
                   return (
@@ -1722,11 +1737,11 @@ export default function AuditoriaModule({
                         </div>
                       ) : (
                         <div className="py-4 text-center text-xs text-slate-400">
-                          Nenhum agente atribuído a esta categoria no momento.
+                          Nenhum agente atribuído à auditoria geral no momento.
                         </div>
                       )}
                       <p className="text-[11px] text-slate-400 leading-relaxed">
-                        Apenas administradores ativos podem atribuir, alterar ou desvincular agentes globais nas etapas da Auditoria.
+                        Apenas administradores ativos podem atribuir, alterar ou desvincular agentes globais na auditoria geral.
                       </p>
                     </div>
                   );
@@ -1769,18 +1784,18 @@ export default function AuditoriaModule({
                             type="button"
                             disabled={isSavingAgentAssignment}
                             onClick={async () => {
-                              const catLabel = CANONICAL_CATEGORIES.find((c) => c.id === activeStageId)?.name || activeStageId;
+                              const catLabel = 'Auditoria geral do condomínio';
                               setIsSavingAgentAssignment(true);
                               const result = await persistAssignmentToBackend({
                                 agentId: agent.id,
                                 target: 'auditoria',
-                                categoryKey: activeStageId,
+                                categoryKey: 'auditoria_geral',
                                 categoryLabel: catLabel,
                               });
                               setIsSavingAgentAssignment(false);
                               if (result.ok) {
                                 setIsAgentModalOpen(false);
-                                setFeedbackMessage(`Agente "${agent.name}" atribuído e salvo para a etapa de auditoria.`);
+                                setFeedbackMessage(`Agente "${agent.name}" atribuído ao chat geral da auditoria.`);
                               } else {
                                 setFeedbackMessage(result.error || 'Erro ao salvar atribuição do agente.');
                               }
@@ -1821,18 +1836,18 @@ export default function AuditoriaModule({
                           disabled={isSavingAgentAssignment}
                           onClick={async () => {
                             setIsSavingAgentAssignment(true);
-                            const result = await removeAssignmentFromBackend('auditoria', activeStageId);
+                            const result = await removeAssignmentFromBackend('auditoria', 'auditoria_geral');
                             setIsSavingAgentAssignment(false);
                             if (result.ok) {
                               setIsAgentModalOpen(false);
-                              setFeedbackMessage('Agente desvinculado da etapa no servidor.');
+                              setFeedbackMessage('Agente desvinculado da auditoria geral.');
                             } else {
-                              setFeedbackMessage(result.error || 'Erro ao desvincular agente da etapa.');
+                              setFeedbackMessage(result.error || 'Erro ao desvincular agente da auditoria geral.');
                             }
                           }}
                           className="w-full py-2 bg-slate-800 hover:bg-rose-950/40 hover:text-rose-300 hover:border-rose-800/50 border border-transparent text-slate-400 text-xs font-semibold rounded-xl cursor-pointer transition-colors disabled:opacity-50"
                         >
-                          {isSavingAgentAssignment ? 'Salvando...' : 'Desvincular Agente desta Etapa'}
+                          {isSavingAgentAssignment ? 'Salvando...' : 'Desvincular Agente da Auditoria Geral'}
                         </button>
                       </div>
                     )}

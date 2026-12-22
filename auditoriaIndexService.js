@@ -1339,9 +1339,9 @@ export async function searchDocumentContent(params, userAuth, supabaseAdmin) {
     if (pageMin !== null) qBuilder = qBuilder.gte('page_number', pageMin);
     if (pageMax !== null) qBuilder = qBuilder.lte('page_number', pageMax);
 
-    const scoped = scopedCondoId && scopedCategory && targetCondoId;
+    const scoped = scopedCondoId && targetCondoId;
     const loaded = scoped
-      ? await loadScopedChunks(supabaseAdmin, targetCondoId, [...getCategoryAliases(effectiveCategory)], docFilter, pageMin, pageMax)
+      ? await loadScopedChunks(supabaseAdmin, targetCondoId, effectiveCategory ? [...getCategoryAliases(effectiveCategory)] : null, docFilter, pageMin, pageMax, !scopedCategory)
       : await qBuilder;
     const { data, error } = loaded;
 
@@ -1713,9 +1713,9 @@ export async function readDocumentSection(params, userAuth, supabaseAdmin) {
     if (targetCondoId) qBuilder = qBuilder.eq('condo_id', targetCondoId);
     qBuilder = qBuilder.eq('page_number', pageNum);
 
-    const scoped = scopedCondoId && scopedCategory && targetCondoId;
+    const scoped = scopedCondoId && targetCondoId;
     const loaded = scoped
-      ? await loadScopedChunks(supabaseAdmin, targetCondoId, [...getCategoryAliases(effectiveCategory)], docRef, pageNum, pageNum)
+      ? await loadScopedChunks(supabaseAdmin, targetCondoId, effectiveCategory ? [...getCategoryAliases(effectiveCategory)] : null, docRef, pageNum, pageNum, !scopedCategory)
       : await qBuilder;
     const { data, error } = loaded;
 

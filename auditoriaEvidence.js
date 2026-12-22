@@ -18,14 +18,27 @@ export function searchTerms(query) {
 }
 
 // Keep the SQL limit from silently excluding later documents in the condo.
-export async function loadScopedChunks(db, condoId, categories, doc, min, max) {
-  const statuses = await db.from('auditoria_documentos_status')
+export async function loadScopedChunks(db, condoId, categories, doc, min, max, linkedOnly = false) {
+  let linked = null;
+  if (linkedOnly) {
+    // Never expose an orphaned index after a document has been unlinked.
+    let q = db.from('auditoria_documentos').select('id,drive_file_id,category').eq('condo_id', condoId);
+    if (categories) q = q.in('category', categories);
+    const result = await q;
+    if (result.error) return result;
+    linked = new Map((result.data || []).map(d => [d.id, d]));
+    if (!linked.size) return { data: [], error: null, limited: false };
+  }
+  let statusQuery = db.from('auditoria_documentos_status')
     .select('document_id,drive_file_id,category,indexing_status,active_version')
-    .eq('condo_id', condoId).in('category', categories);
+    .eq('condo_id', condoId);
+  if (categories) statusQuery = statusQuery.in('category', categories);
+  const statuses = await statusQuery;
   if (statuses.error) return statuses;
   const versions = new Map();
   for (const st of statuses.data || []) {
-    if (st.indexing_status !== 'indexed' || !categories.includes(st.category)) continue;
+    if (st.indexing_status !== 'indexed' || (categories && !categories.includes(st.category))) continue;
+    if (linked && (linked.get(st.document_id)?.drive_file_id !== st.drive_file_id || linked.get(st.document_id)?.category !== st.category)) continue;
     if (doc && doc !== st.document_id && doc !== st.drive_file_id) continue;
     if (st.active_version === 0) continue;
     versions.set(st.document_id, st);
@@ -286,13 +299,13 @@ export function checkBudgetConclusion(question, answer, tools) {
 }
 
 export async function loadForecastChecks(db, scope, question) {
-  if (!db || !scope?.verifiedByServer || !/orcament/.test(normalize(scope.category)) ||
+  if (!db || !scope?.verifiedByServer || (scope.category && !/orcament/.test(normalize(scope.category))) ||
       !/despes|orcament|subtot|arrecad/.test(normalize(question))) return [];
   const documents = (scope.documents || []).filter(doc =>
-    doc.indexing_status === 'indexed' && /\.xlsx$/i.test(doc.drive_file_name));
+    doc.indexing_status === 'indexed' && /\.xlsx$/i.test(doc.drive_file_name) && (scope.category || /orcament/.test(normalize(doc.category))));
   if (!documents.length) return [];
   const categories = [...new Set(documents.map(doc => doc.category))];
-  const {data, error, limited} = await loadScopedChunks(db, scope.condoId, categories, '', null, null);
+  const {data, error, limited} = await loadScopedChunks(db, scope.condoId, categories, '', null, null, !scope.category);
   if (error || limited) return [];
   const pages = new Map();
   for (const row of data) {

@@ -70,3 +70,28 @@ test('Orçamento inclui abas relacionadas e sinaliza recorte de aba grande, isol
   assert.match(cue,/cota, fundos/);
   assert.equal(auditRevision(q,'Mensal: 100,00\nAnual: 1.200,00',[result],false),'');
 });
+
+
+test('Auditoria geral: consulta categorias vinculadas do mesmo condomínio e apenas versões ativas', async () => {
+  const a = { condo_id:'c',category:'atas',document_id:'a',drive_file_id:'fa',indexing_status:'indexed',active_version:2 };
+  const b = { ...a,category:'regimento',document_id:'b',drive_file_id:'fb' };
+  const orphan = { ...a,document_id:'x',drive_file_id:'fx' };
+  const other = { ...a,condo_id:'z',document_id:'z',drive_file_id:'fz' };
+  const chunks = [a,b,orphan,other].map(st=>({...st,indexing_version:2}));
+  chunks.push({...chunks[0],indexing_version:1});
+  const tables = {
+    auditoria_documentos: [a,b,other].map(st=>({id:st.document_id,condo_id:st.condo_id,drive_file_id:st.drive_file_id,category:st.category})),
+    auditoria_documentos_status: [a,b,orphan,other],
+    auditoria_documentos_index: chunks,
+  };
+  const db = {from(table) {
+    return {data:tables[table], select(){return this}, eq(k,v){this.data=this.data.filter(r=>r[k]===v);return this},
+      in(k,v){this.data=this.data.filter(r=>v.includes(r[k]));return this},order(){return this}};
+  }};
+  const result = await loadScopedChunks(db,'c',null,'',null,null,true);
+  assert.deepEqual(result.data, chunks.slice(0,2));
+  assert.deepEqual((await loadScopedChunks(db,'c',['atas'],'',null,null,true)).data,[chunks[0]]);
+  assert.deepEqual((await loadScopedChunks(db,'c',null,'b',null,null,true)).data,[chunks[1]]);
+  assert.deepEqual((await loadScopedChunks(db,'c',null,'x',null,null,true)).data,[]);
+  assert.deepEqual((await loadScopedChunks(db,'c',null,'z',null,null,true)).data,[]);
+});

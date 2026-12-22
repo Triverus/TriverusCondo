@@ -30,6 +30,7 @@ export interface AuditoriaPopupProps {
   activeRightTab: 'ia' | 'documentos' | 'memorias';
   onSelectRightTab: (tab: 'ia' | 'documentos' | 'memorias') => void;
   linkedDocuments: Record<string, LinkedDocument[]>;
+  otherDocumentCount?: number;
   folderLinks: Record<string, FolderLink>;
   analysesMap: Record<string, any>;
   isLoadingDocuments: boolean;
@@ -130,6 +131,7 @@ export default function AuditoriaPopup({
   activeRightTab,
   onSelectRightTab,
   linkedDocuments,
+  otherDocumentCount = 0,
   folderLinks,
   analysesMap,
   isLoadingDocuments,
@@ -167,8 +169,9 @@ export default function AuditoriaPopup({
   const activeStage = CANONICAL_CATEGORIES.find((c) => c.id === activeStageId) || CANONICAL_CATEGORIES[0];
   const activeStageDocs = linkedDocuments[activeStageId] || [];
   const activeStageFolder = folderLinks[activeStageId];
-  const stageMessages = chatMessagesByStage[activeStageId] || [];
-  const hasDocsInStage = activeStageDocs.length > 0;
+  const stageMessages = chatMessagesByStage[selectedCondo.id] || [];
+  const auditDocCount = Object.values(linkedDocuments).reduce((total, docs) => total + docs.length, otherDocumentCount);
+  const hasDocsInStage = auditDocCount > 0;
 
   const [comparing, setComparing] = React.useState(false);
   const plusMenuRef = useRef<HTMLDivElement>(null);
@@ -198,8 +201,8 @@ export default function AuditoriaPopup({
       }`}
     >
       {comparing && isAdmin && assignedAgent?.modelId && (
-        <AuditoriaComparison key={[selectedCondo.id, activeStageId, assignedAgent.id].join('/')}
-          condoId={selectedCondo.id} category={activeStageId} agent={assignedAgent}
+        <AuditoriaComparison key={[selectedCondo.id, 'auditoria_geral', assignedAgent.id].join('/')}
+          condoId={selectedCondo.id} category="auditoria_geral" agent={assignedAgent}
           initialQuestion={chatInput.trim() || [...stageMessages].reverse().find(m=>m.role === 'user')?.content || ''}
           onClose={()=>setComparing(false)} />
       )}
@@ -305,18 +308,13 @@ export default function AuditoriaPopup({
             {/* 1. Botão de IA com ícone de brilho */}
             <button
               type="button"
-              disabled={!hasDocsInStage}
-              onClick={() => {
-                if (hasDocsInStage) onSelectRightTab('ia');
-              }}
+              onClick={() => onSelectRightTab('ia')}
               className={`w-10 h-10 rounded-2xl flex items-center justify-center transition-all ${
-                activeRightTab === 'ia' && hasDocsInStage
+                activeRightTab === 'ia'
                   ? 'bg-gradient-to-br from-amber-500 to-[#FF6600] text-white shadow-lg shadow-orange-500/25 ring-1 ring-orange-400/40 cursor-pointer'
-                  : !hasDocsInStage
-                  ? 'bg-[#303034]/50 border border-[#3f3f46]/60 text-slate-600 opacity-40 cursor-not-allowed'
                   : 'bg-[#303034] border border-[#3f3f46] text-slate-400 hover:text-white hover:bg-[#3f3f46] cursor-pointer'
               }`}
-              title={hasDocsInStage ? 'Assistente de IA' : 'IA desabilitada: nenhum PDF disponível nesta etapa'}
+              title="Assistente de IA do condomínio"
             >
               <SparklesIcon className="w-5 h-5" />
             </button>
@@ -389,78 +387,14 @@ export default function AuditoriaPopup({
               ------------------------------------------------------------- */}
           {activeRightTab === 'ia' && (
             <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
-              {/* ESTADO DE IA DESABILITADA (SEM DOCUMENTOS NA ETAPA) */}
+              <div className="px-5 py-3 border-b border-[#303034] shrink-0"><h2 className="text-sm font-semibold text-white">Auditoria geral</h2><p className="text-xs text-slate-400 mt-1">{selectedCondo.name} · {auditDocCount} documentos vinculados</p></div>
+              {/* ESTADO DE IA DESABILITADA (SEM DOCUMENTOS NO CONDOMÍNIO) */}
               {!hasDocsInStage ? (
-                <div className="flex-1 flex flex-col items-center justify-center p-6 md:p-12 text-center overflow-y-auto animate-in fade-in duration-150">
-                  {/* Ícone do Google Drive em destaque dentro de superfície escura */}
-                  <div className="w-24 h-24 rounded-2xl bg-[#242428] border border-[#303034] flex items-center justify-center shadow-xl shadow-black/20 mb-6">
-                    <GoogleDriveLogoSvg className="w-12 h-12" />
-                  </div>
-
-                  {/* Título */}
-                  <h2 className="text-xl md:text-2xl font-bold text-white tracking-tight mb-2.5">
-                    {activeStageFolder ? 'Nenhum PDF sincronizado nesta pasta' : 'Vincule a pasta de documentos'}
-                  </h2>
-
-                  {/* Texto contextual explicando a etapa selecionada */}
-                  <p className="text-xs md:text-sm text-slate-400 max-w-md text-center leading-relaxed mb-7">
-                    {activeStageFolder ? (
-                      <>
-                        A pasta <strong className="text-slate-100 font-semibold">{activeStageFolder.drive_folder_name}</strong> está vinculada, mas não possui documentos PDF sincronizados para análise.
-                      </>
-                    ) : (
-                      <>
-                        Para começar a analisar{' '}
-                        <strong className="text-slate-100 font-semibold">
-                          {activeStage.name === 'Convenção'
-                            ? 'a Convenção do condomínio'
-                            : activeStage.name === 'Regimento Interno'
-                            ? 'o Regimento Interno'
-                            : activeStage.name === 'Prestação de contas'
-                            ? 'a Prestação de contas'
-                            : activeStage.name === 'Previsão Orçamentária'
-                            ? 'a Previsão Orçamentária'
-                            : `os documentos de ${activeStage.name}`}
-                        </strong>
-                        , vincule a pasta correspondente no Google Drive.
-                      </>
-                    )}
-                  </p>
-
-                  {/* Botões de Ação para Vincular/Sincronizar */}
-                  <div className="flex items-center gap-3 flex-wrap justify-center">
-                    {activeStageFolder ? (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() => onSyncFolder(activeStageId, activeStageFolder.drive_folder_id)}
-                          disabled={syncingCategory === activeStageId}
-                          className="px-8 py-3.5 rounded-2xl bg-gradient-to-r from-[#FF6600] to-[#ff5000] hover:from-[#ff7711] hover:to-[#ff6600] active:scale-[0.99] text-white font-bold text-sm tracking-wider uppercase transition-all duration-150 cursor-pointer flex items-center gap-3 shadow-lg shadow-orange-500/30 disabled:opacity-50"
-                        >
-                          <svg className={`w-5 h-5 ${syncingCategory === activeStageId ? 'animate-spin' : ''}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-                          </svg>
-                          <span>{syncingCategory === activeStageId ? 'SINCRONIZANDO...' : 'SINCRONIZAR PASTA'}</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onOpenLinkFolderModal(activeStageId)}
-                          className="px-6 py-3.5 rounded-2xl bg-[#303034] hover:bg-[#3f3f46] text-slate-200 font-bold text-xs tracking-wider uppercase transition-all cursor-pointer border border-[#3f3f46]"
-                        >
-                          TROCAR PASTA
-                        </button>
-                      </>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => onOpenLinkFolderModal(activeStageId)}
-                        className="px-8 py-3.5 rounded-2xl bg-gradient-to-r from-[#FF6600] to-[#ff5000] hover:from-[#ff7711] hover:to-[#ff6600] active:scale-[0.99] text-white font-bold text-sm tracking-wider uppercase transition-all duration-150 cursor-pointer flex items-center gap-3 shadow-lg shadow-orange-500/30"
-                      >
-                        <GoogleDriveLogoSvg className="w-5 h-5" />
-                        <span>VINCULAR DOCUMENTOS</span>
-                      </button>
-                    )}
-                  </div>
+                <div className="flex-1 flex flex-col items-center justify-center p-6 text-center">
+                  <GoogleDriveLogoSvg className="w-12 h-12 mb-4" />
+                  <h2 className="text-lg font-bold text-white">{isLoadingDocuments ? 'Carregando documentos' : 'Nenhum documento vinculado'}</h2>
+                  <p className="text-sm text-slate-400 mt-2 max-w-md">Selecione uma categoria para gerenciar os arquivos e pastas do condomínio.</p>
+                  <button type="button" onClick={() => onSelectRightTab('documentos')} className="mt-5 px-5 py-2.5 rounded-xl bg-[#FF6600] text-white text-sm font-semibold">Gerenciar documentos</button>
                 </div>
               ) : (
                 /* ESTADO COM DOCUMENTOS DISPONÍVEIS NA IA */
@@ -479,11 +413,11 @@ export default function AuditoriaPopup({
                           <p>
                             {assignedAgent ? (
                               <>
-                                Olá! Sou <strong>{assignedAgent.name}</strong> ({assignedAgent.role}). Identifiquei {activeStageDocs.length} {activeStageDocs.length === 1 ? 'documento' : 'documentos'} nesta etapa de <strong>{activeStage.name}</strong>. Como posso te apoiar na auditoria?
+                                Olá! Sou <strong>{assignedAgent.name}</strong> ({assignedAgent.role}). Posso consultar os {auditDocCount} documentos vinculados a este condomínio. Como posso te apoiar na auditoria?
                               </>
                             ) : (
                               <>
-                                Nenhum agente está atribuído à etapa de <strong>{activeStage.name}</strong>. {isAdmin ? 'Use o botão "+" abaixo para atribuir um agente configurado.' : 'Solicite a um administrador que atribua um agente para esta categoria.'}
+                                Nenhum agente está atribuído à auditoria geral. {isAdmin ? 'Use o botão "+" abaixo para atribuir um agente configurado.' : 'Solicite a um administrador que atribua um agente para a auditoria geral.'}
                               </>
                             )}
                           </p>
@@ -585,7 +519,7 @@ export default function AuditoriaPopup({
                               : 'Escolher Agente'
                             : assignedAgent
                             ? `Agente: ${assignedAgent.name}`
-                            : 'Ver Agente da Etapa'}
+                            : 'Ver Agente da Auditoria'}
                         </span>
                       </button>
                     </div>
@@ -619,8 +553,8 @@ export default function AuditoriaPopup({
                     }}
                     placeholder={
                       hasDocsInStage
-                        ? "Envie uma mensagem para o assistente..."
-                        : "Vincule ao menos um PDF para conversar com o assistente..."
+                        ? "Pergunte sobre os documentos do condomínio..."
+                        : "Vincule documentos do condomínio para conversar..."
                     }
                     className={`flex-1 bg-transparent text-xs md:text-sm text-slate-100 placeholder-slate-500 focus:outline-none px-2 ${
                       !hasDocsInStage ? 'cursor-not-allowed opacity-60' : ''

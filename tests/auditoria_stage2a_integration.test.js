@@ -1057,6 +1057,47 @@ describe('TRIVERUS Etapa 2A — Integração Real dos Agentes à Auditoria (Cen�
     assert.match(frontendSrc, /removeAssignmentFromBackend/);
   });
 
+  test('Auditoria geral: reúne categorias, usa atribuição explícita e bloqueia outro condomínio', async () => {
+    const general = { ...mockDb.tables.agent_assignments[0], id: 'assign-general', category_key: 'auditoria_geral', category_label: 'Auditoria geral' };
+    const send = (token, agentId = 'agent-auditor-1') => fetch(baseUrl + '/api/condo/chat', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+      body: JSON.stringify({ agentId, messages: [{role:'user',content:'Compare as regras de temporada'}],
+        client_context:{mode:'auditoria',condoId:'condo-a',category:'auditoria_geral'} }),
+    });
+    const unassigned = await (await send('tok-colab-owner')).json();
+    assert.equal(unassigned.error_type, 'auditoria_agent_not_assigned');
+    mockDb.tables.agent_assignments.push(general);
+    assert.equal((await send('tok-colab-other')).status, 403);
+    assert.equal((await send('tok-colab-owner','agent-sem-cap-2')).status, 403);
+    const regStatus = mockDb.tables.auditoria_documentos_status.find(s=>s.document_id==='doc-reg-a');
+    Object.assign(regStatus,{indexing_status:'indexed',total_chunks:1,total_pages:2,active_version:1});
+    mockDb.tables.auditoria_documentos_index.push({
+      ...mockDb.tables.auditoria_documentos_index[0], id:'reg-general', document_id:'doc-reg-a',
+      drive_file_id:'drive-reg-a', drive_file_name:'Regimento_Scan_Solar.pdf', category:'regimento_interno',
+      page_number:2,content:'Locação por temporada exige cadastro.',content_clean:'locacao por temporada exige cadastro',
+    });
+    openRouterHandler = async (body,n) => ({
+      model:'google/gemini-2.5-flash',
+      choices:[{message:n===1?{content:null,tool_calls:[
+        {id:'both',type:'function',function:{name:'search_document_content',arguments:JSON.stringify({query:'temporada'})}},
+        {id:'other',type:'function',function:{name:'search_document_content',arguments:JSON.stringify({query:'multa',condoId:'condo-b'})}},
+      ]}:{content:'As regras constam na convenção [[E1]] e no regimento [[E2]].'}}],
+    });
+    const res = await send('tok-colab-owner');
+    const data = await res.json();
+    assert.equal(res.status,200);
+    assert.equal(data.ok,true);
+    const system = openRouterCapturedRequests[0].messages[0].content;
+    assert.match(system,/todas as categorias documentais vinculadas/);
+    assert.match(system,/Convencao_Solar_2025\.pdf/);
+    assert.match(system,/Regimento_Scan_Solar\.pdf/);
+    assert.doesNotMatch(system,/Convencao_Imperial\.pdf/);
+    const toolMessages = openRouterCapturedRequests[1].messages.filter(m=>m.role==='tool');
+    const both = JSON.parse(toolMessages.find(m=>m.tool_call_id==='both').content);
+    assert.deepEqual(new Set(both.paginas_contexto.map(p=>p.documento_id)),new Set(['doc-conv-a','doc-reg-a']));
+    assert.equal(JSON.parse(toolMessages.find(m=>m.tool_call_id==='other').content).error,'permission_denied');
+  });
+
   test('Cenário H — read_auditoria_documento aplica política de privacidade (max_privacy vs safety_retention), sem plugins externos', async () => {
     const page1 = 'BT /F1 12 Tf 72 720 Td (Convencao Condominio Solar - Clausula 9: Fundo de reserva 10%.) Tj ET';
     const objects = [
