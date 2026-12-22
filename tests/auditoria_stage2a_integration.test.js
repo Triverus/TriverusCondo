@@ -1172,7 +1172,7 @@ describe('TRIVERUS Etapa 2A — Integração Real dos Agentes à Auditoria (Cen�
         const batch=JSON.parse(body.messages[1].content);
         extracted+=batch.length;
         assert.equal(body.tools,undefined);
-        return {model:'google/gemini-2.5-flash',choices:[{message:{content:JSON.stringify({pages:batch.map(p=>({page:p.page,quotes:[p.text.split('. ')[0]+'.']}))})}}],usage:{prompt_tokens:100,completion_tokens:20,total_tokens:120}};
+        return {model:'google/gemini-2.5-flash',choices:[{message:{content:JSON.stringify({pages:batch.map(p=>({page:p.page,segments:[1]}))})}}],usage:{prompt_tokens:100,completion_tokens:20,total_tokens:120}};
       }
       assert.equal(body.tools,undefined);
       return {model:'google/gemini-2.5-flash',choices:[{message:{content:'Conclusão sem evidência (Ata.pdf, Página 3).'}}],usage:{prompt_tokens:100,completion_tokens:20,total_tokens:120}};

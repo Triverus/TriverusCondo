@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { getNormativePlan, hasCompleteCoverage, renderCoverage } from '../auditoriaCoverage.js';
 import { createCitationRegistry } from '../auditoriaCitations.js';
-import { partitionNormativePages, needsNormativeBatches, parseNormativeExtraction, investigateNormativeBatches, renderNormativeFallback } from '../auditoriaNormativeBatches.js';
+import { partitionNormativePages, needsNormativeBatches, parseNormativeExtraction, investigateNormativeBatches, confirmRecoveryPages, renderNormativeFallback } from '../auditoriaNormativeBatches.js';
 
 const docs = [
   ['conv','convencao',18], ['reg','regimento_interno',14], ['ata1','atas_assembleias',27],
@@ -14,7 +14,7 @@ const pages=docs.flatMap(d=>Array.from({length:d.total_pages},(_,i)=>({
   documento_id:d.id,arquivo:d.drive_file_name,pagina:i+1,
   texto:'Texto literal da decisão '+d.id+' '+(i+1)+'. '+('Texto indexado de teste. '.repeat(80)),
 })));
-const complete=async batch=>({ok:true,content:JSON.stringify({pages:batch.map(p=>({page:p.page,quotes:[p.text.split('. ')[0]+'.']}))})});
+const complete=async batch=>({ok:true,content:JSON.stringify({pages:batch.map(p=>({page:p.page,segments:[1]}))})});
 
 test('110 pages exceeding one context are processed in bounded batches with actual citations',async()=>{
   const plan=planFor(), citations=createCitationRegistry(docs);
@@ -22,7 +22,7 @@ test('110 pages exceeding one context are processed in bounded batches with actu
   assert.equal(needsNormativeBatches(pages,56000),true);
   assert.equal(needsNormativeBatches(pages.slice(0,2),56000),false);
   let active=0,maxActive=0,calls=0;
-  const result=await investigateNormativeBatches({pages,plan,citations,charLimit:26000,summaryBudget:56000,
+  const result=await investigateNormativeBatches({pages,plan,citations,charLimit:26000,summaryBudget:100000,
     complete:async(batch)=>{calls++;active++;maxActive=Math.max(maxActive,active);await new Promise(r=>setTimeout(r,1));active--;return complete(batch)}});
   assert.ok(calls>1); assert.ok(maxActive<=3);
   assert.equal(hasCompleteCoverage(plan),true);
@@ -56,4 +56,37 @@ test('oversized pages, budget exhaustion and missing batches are explicit; fallb
   assert.match(renderCoverage(plan),/Extração ou síntese parcial/);
   assert.match(renderNormativeFallback(result.evidence),/não achados confirmados/);
   assert.match(renderNormativeFallback(result.evidence),/Texto literal da decisão/);
+});
+
+test('real failure pattern: invalid norms and missing pages are retried, then recovered as original text',async()=>{
+  const plan=planFor(), citations=createCitationRegistry(docs);
+  const calls=[];
+  const result=await investigateNormativeBatches({pages,plan,citations,charLimit:26000,summaryBudget:200000,recoverFullPages:true,
+    complete:async batch=>{
+      calls.push(batch.length);
+      return {ok:true,content:JSON.stringify({pages:batch.filter(p=>p.category==='atas_assembleias').map(p=>({page:p.page,segments:[1]}))})};
+    }});
+  assert.ok(calls.some(n=>n<=3));
+  assert.equal(plan.byId.get('conv').supplied.size,0);
+  assert.equal(result.fullPages.filter(p=>p.category==='convencao').length,18);
+  assert.equal(result.fullPages.filter(p=>p.category==='regimento_interno').length,14);
+  assert.ok(result.selected.some(p=>p.category==='atas_assembleias'));
+  assert.equal(hasCompleteCoverage(plan),false);
+  confirmRecoveryPages(plan,result.fullPages);
+  assert.equal(hasCompleteCoverage(plan),true);
+  assert.match(renderCoverage(plan),/Recuperação direta/);
+  assert.match(renderCoverage(plan),/32 de 32/);
+  assert.ok(citations.check('Fonte '+result.fullPages[0].marker).ok);
+});
+
+test('invalid segment IDs cannot become citations, but a valid neighbouring page survives',async()=>{
+  const plan=planFor(), citations=createCitationRegistry(docs);
+  const sample=pages.slice(0,2);
+  const result=await investigateNormativeBatches({pages:sample,plan,citations,charLimit:26000,summaryBudget:20000,
+    complete:async()=>({ok:true,content:JSON.stringify({pages:[{page:1,segments:[1,999999]},{page:2,segments:[1]}]})})});
+  assert.equal(plan.byId.get('conv').supplied.has(1),false);
+  assert.equal(plan.byId.get('conv').supplied.has(2),true);
+  assert.equal(result.evidence.length,2);
+  assert.ok(result.evidence.every(e=>e.quote.includes('Texto literal')));
+  assert.equal(plan.batchReport.completed,0);
 });

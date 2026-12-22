@@ -1,4 +1,4 @@
-import { needsNormativeBatches, investigateNormativeBatches, extractionSystem, renderNormativeFallback } from './auditoriaNormativeBatches.js';
+import { needsNormativeBatches, investigateNormativeBatches, extractionSystem, renderNormativeFallback, confirmRecoveryPages } from './auditoriaNormativeBatches.js';
 import { createCitationRegistry, citationRules } from './auditoriaCitations.js';
 import { isGeneralAudit, isInventoryOnly, renderInventory, getNormativePlan, loadNormativePages, selectNormativeEvidence, observeNormativeEvidence, renderCoverage, unsafeNormativeConclusion, normativeInstructions, hasCompleteCoverage, normativeProofIssue } from './auditoriaCoverage.js';
 import { investigationRules, auditRevision, loadForecastChecks, checkBudgetConclusion, consolidateAudit, missingSections } from './auditoriaEvidence.js';
@@ -645,6 +645,7 @@ export async function executeAgentChat(options: ExecutionOptions): Promise<Execu
   let checkedDraft = '';
   let auditError = '';
   let batchEvidence = null;
+  let batchRecoveryPages: Array<{documentId:string;category?:string;document:string;page:number;text:string;marker:string}> = [];
   const lastUserMsg = messages.filter((m) => m.role === 'user').pop()?.content || '';
   let finalContent: string | null = null;
   let finalResponseMeta: Awaited<ReturnType<typeof createOpenRouterChatCompletion>> | null = null;
@@ -675,13 +676,14 @@ export async function executeAgentChat(options: ExecutionOptions): Promise<Execu
         const result = await investigateNormativeBatches({
           pages: allPages, plan: normativePlan, citations,
           charLimit: Math.min(26000, Math.max(1000, (capability?.contextWindow || 32000) * 2 - 12000)),
-          summaryBudget: budget,
-          complete: async (batch: Array<{page:number;category?:string;text:string}>, timeoutMs: number) => {
+          summaryBudget: Math.max(budget, Math.min(200000, Math.floor((capability?.contextWindow || 32000) * 2 - existingChars - 28000))),
+          recoverFullPages: true,
+          complete: async (batch: Array<{page:number;category?:string;segments:Array<{id:number;text:string}>}>, timeoutMs: number) => {
             const response = await createOpenRouterChatCompletion({
               model: modelInfo.canonicalModel,
               messages: [{role:'system',content:extractionSystem},{role:'user',content:JSON.stringify(batch)}],
               ...haikuOptions,
-              max_tokens: Math.min(4096, capability?.maxOutputTokens || 4096),
+              max_tokens: Math.min(3072, capability?.maxOutputTokens || 3072),
               temperature: temperatureToSend, user: activeToolContext.userId, privacy: privacyContext, timeoutMs,
             });
             aggregatedUsage = accumulateUsage(aggregatedUsage, response.usage);
@@ -689,8 +691,9 @@ export async function executeAgentChat(options: ExecutionOptions): Promise<Execu
           },
         });
         batchEvidence = result.evidence;
+        batchRecoveryPages = result.fullPages;
         MAX_ITERATIONS = 2; // bounded synthesis and one correction
-        conversationMessages.push({role:'user',content:'Extração em lotes pelo servidor. Os trechos abaixo são literais, mas não são conclusões. Confronte cada decisão com a regra aplicável, cite SOMENTE o marcador de cada trecho, sem digitar nomes de arquivos, artigos ou páginas. Não declare conformidade geral; indique insuficiência de evidências e eventuais lotes pendentes.\n'+renderCoverage(normativePlan)+'\n'+JSON.stringify(result.selected)});
+        conversationMessages.push({role:'user',content:'Extração em lotes pelo servidor. Os trechos abaixo são literais, mas não são conclusões. Confronte cada decisão com a regra aplicável, cite SOMENTE o marcador de cada trecho, sem digitar nomes de arquivos, artigos ou páginas. Não declare conformidade geral; indique insuficiência de evidências e eventuais lotes pendentes. As páginas completas em texto original abaixo integram efetivamente a consulta, inclusive as normas recuperadas após falha de extração; use-as no confronto. A cobertura será registrada pelo servidor após a resposta.\n'+JSON.stringify({trechosSelecionados:result.selected,paginasOriginais:result.fullPages.map(({documentId,...page})=>page)})});
       } else {
         const pages = selectNormativeEvidence(normativePlan, allPages, budget);
         const evidence = citations.attach('search_document_content', {ok:true, paginas_contexto:pages});
@@ -717,17 +720,19 @@ export async function executeAgentChat(options: ExecutionOptions): Promise<Execu
           ? Math.max(brainParams.maxOutputTokens, 4096) : brainParams.maxOutputTokens,
         temperature: temperatureToSend,
         tools: reviewed || batchEvidence ? undefined : toolsPayload,
+        ...(batchEvidence ? {timeoutMs: 45000} : {}),
         user: activeToolContext.userId,
         privacy: privacyContext,
       });
 
+      if (orRes.ok && batchRecoveryPages.length) confirmRecoveryPages(normativePlan, batchRecoveryPages);
       finalResponseMeta = orRes;
       aggregatedUsage = accumulateUsage(aggregatedUsage, orRes.usage);
 
       if (!orRes.ok) {
         if (batchEvidence) {
           auditError = 'audit_batch_synthesis_error';
-          finalContent = renderNormativeFallback(batchEvidence);
+          finalContent = renderNormativeFallback(batchEvidence.length ? batchEvidence : batchRecoveryPages.map(p=>({document:p.document,page:p.page,quote:p.text.slice(0,650)})));
           break;
         }
         console.log('[AgentEngine OpenRouter Notice]', JSON.stringify({
@@ -897,6 +902,10 @@ export async function executeAgentChat(options: ExecutionOptions): Promise<Execu
       }
     }
 
+    if (batchEvidence && !finalContent?.trim() && !checkedDraft) {
+      auditError = 'audit_batch_synthesis_error';
+      finalContent = renderNormativeFallback(batchEvidence.length ? batchEvidence : batchRecoveryPages.map(p=>({document:p.document,page:p.page,quote:p.text.slice(0,650)})));
+    }
     if (!finalContent?.trim() && !checkedDraft && !outputLimitReached) {
       const synthMessages: OpenRouterChatMessage[] = [
         ...conversationMessages,
@@ -986,9 +995,9 @@ export async function executeAgentChat(options: ExecutionOptions): Promise<Execu
       if (!auditError && !hasCompleteCoverage(normativePlan)) {
         finalContent = '**Análise preliminar — cobertura parcial.** As conclusões abaixo não certificam a conformidade geral do condomínio.\n\n' + finalContent;
       }
-      if (batchEvidence && (auditError || !batchEvidence.length || ['length', 'max_tokens'].includes(finalResponseMeta?.finishReason || ''))) {
+      if (batchEvidence && (auditError || (!batchEvidence.length && !batchRecoveryPages.length) || ['length', 'max_tokens'].includes(finalResponseMeta?.finishReason || ''))) {
         auditError = auditError || 'audit_evidence_missing';
-        finalContent = renderNormativeFallback(batchEvidence);
+        finalContent = renderNormativeFallback(batchEvidence.length ? batchEvidence : batchRecoveryPages.map(p=>({document:p.document,page:p.page,quote:p.text.slice(0,650)})));
       }
       finalContent += '\n\n' + renderCoverage(normativePlan);
     }

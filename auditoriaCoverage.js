@@ -202,7 +202,10 @@ export function renderCoverage(plan) {
   if (plan.batchReport) {
     const b = plan.batchReport;
     text.push('', '**Leitura em lotes:** '+b.completed+' de '+b.total+' lotes retornaram extração verificável; '+b.facts+' trechos literais recuperados. '+b.included+' trechos disponibilizados à síntese.');
-    if (b.completed !== b.total || b.included !== b.facts) text.push('**Extração ou síntese parcial:** há lotes ou evidências pendentes. Não conclua a auditoria geral.');
+    if (b.recoveryPages) text.push('**Recuperação direta:** '+b.recovered+' de '+b.recoveryPages+' páginas originais adicionais foram disponibilizadas na síntese (incluindo normas).');
+    if (b.attempts) text.push('Tentativas de extração: '+b.attempts+'. '+Object.entries(b.failures||{}).map(([reason,count])=>reason+': '+count).join('; ')+'.');
+    if (!complete || b.included !== b.facts) text.push('**Extração ou síntese parcial:** há páginas ou evidências pendentes. Não conclua a auditoria geral.');
+    else if (b.completed !== b.total) text.push('A cobertura textual foi recuperada por leitura direta; a extração estruturada de alguns lotes não foi concluída.');
   }
   text.push('', 'Disponibilizar texto ao modelo não comprova que cada deliberação foi validada. A conclusão exige confrontar a decisão, a regra aplicável e os dados de comprovação. Ausência de achado não equivale a certificação de conformidade.');
   return text.join('\n');
