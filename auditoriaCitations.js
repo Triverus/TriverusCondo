@@ -143,5 +143,5 @@ export function createCitationRegistry(documents = []) {
       ? 'Marcadores de planilha disponíveis: ' + sheets.join(', ') + '. Confira o documento e o trecho de cada marcador antes de usá-lo. Mantenha endereços de células e remova nomes de arquivos.'
       : '');
   }
-  return { attach, check, revisionHint, hasSources: () => refs.size > 0 };
+  return { attach, check, revisionHint, hasSources: () => refs.size > 0, sourceDocument: id => refs.get(String(id))?.doc };
 }

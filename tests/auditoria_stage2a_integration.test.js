@@ -1098,6 +1098,46 @@ describe('TRIVERUS Etapa 2A — Integração Real dos Agentes à Auditoria (Cen�
     assert.equal(JSON.parse(toolMessages.find(m=>m.tool_call_id==='other').content).error,'permission_denied');
   });
 
+  test('Auditoria geral gera inventário exato sem gastar tokens e sem expor outro condomínio', async () => {
+    mockDb.tables.agent_assignments.push({...mockDb.tables.agent_assignments[0],id:'general-inv',category_key:'auditoria_geral'});
+    const res=await fetch(baseUrl+'/api/condo/chat',{
+      method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer tok-colab-owner'},
+      body:JSON.stringify({agentId:'agent-auditor-1',client_context:{mode:'auditoria',condoId:'condo-a',category:'auditoria_geral'},
+        messages:[{role:'user',content:'Apresente um inventário dos documentos por categoria e indique quais análises cruzadas são possíveis.'}]}),
+    });
+    const data=await res.json();
+    assert.equal(data.ok,true);
+    assert.match(data.text,/Total de vínculos: \*\*2\*\*/);
+    assert.match(data.text,/Convencao_Solar_2025\.pdf/);
+    assert.match(data.text,/Regimento_Scan_Solar\.pdf/);
+    assert.doesNotMatch(data.text,/Imperial/);
+    assert.equal(openRouterCapturedRequests.length,0);
+    assert.equal(data.provider_used,'none');
+  });
+
+  test('Auditoria normativa parcial bloqueia certificação inventada e informa cobertura real', async () => {
+    mockDb.tables.agent_assignments.push({...mockDb.tables.agent_assignments[0],id:'general-norm',category_key:'auditoria_geral'});
+    mockDb.tables.auditoria_documentos.push({id:'ata-norm',condo_id:'condo-a',category:'atas_assembleias',drive_file_id:'fa-norm',drive_file_name:'Ata_normativa.pdf'});
+    mockDb.tables.auditoria_documentos_status.push({document_id:'ata-norm',condo_id:'condo-a',category:'atas_assembleias',drive_file_id:'fa-norm',indexing_status:'indexed',active_version:1,total_pages:3,total_chunks:1});
+    mockDb.tables.auditoria_documentos_index.push({...mockDb.tables.auditoria_documentos_index[0],id:'ata-chunk',document_id:'ata-norm',category:'atas_assembleias',drive_file_id:'fa-norm',drive_file_name:'Ata_normativa.pdf',page_number:2,content:'A assembleia deliberou sobre locação por temporada.'});
+    openRouterHandler=async()=>({model:'google/gemini-2.5-flash',choices:[{message:{content:'Não foram identificadas divergências [[E1]]. Todos os documentos foram analisados integralmente.'}}]});
+    const res=await fetch(baseUrl+'/api/condo/chat',{
+      method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer tok-colab-owner'},
+      body:JSON.stringify({agentId:'agent-auditor-1',client_context:{mode:'auditoria',condoId:'condo-a',category:'auditoria_geral'},
+        messages:[{role:'user',content:'Analise a convenção, o regimento interno e as atas e identifique divergências.'}]}),
+    });
+    const data=await res.json();
+    assert.equal(data.ok,false);
+    assert.equal(data.error_type,'audit_coverage_inconclusive');
+    assert.match(data.text,/Cobertura textual parcial/);
+    assert.match(data.text,/Ata_normativa\.pdf \| 2 \| 3/);
+    assert.doesNotMatch(data.text,/Todos os documentos foram analisados integralmente/);
+    const first=openRouterCapturedRequests[0].messages.map(m=>m.content).join(' ');
+    assert.match(first,/A assembleia deliberou sobre locação por temporada/);
+    assert.match(first,/proibida a locação por temporada/);
+    assert.doesNotMatch(first,/Cláusula secreta do Imperial/);
+  });
+
   test('Cenário H — read_auditoria_documento aplica política de privacidade (max_privacy vs safety_retention), sem plugins externos', async () => {
     const page1 = 'BT /F1 12 Tf 72 720 Td (Convencao Condominio Solar - Clausula 9: Fundo de reserva 10%.) Tj ET';
     const objects = [
