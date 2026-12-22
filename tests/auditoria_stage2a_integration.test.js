@@ -1138,6 +1138,62 @@ describe('TRIVERUS Etapa 2A — Integração Real dos Agentes à Auditoria (Cen�
     assert.doesNotMatch(first,/Cláusula secreta do Imperial/);
   });
 
+  test('Auditoria geral executa leitura em lotes pelo mesmo modelo e preserva evidências quando a síntese cita manualmente', async () => {
+    mockDb.tables.agent_assignments.push({...mockDb.tables.agent_assignments[0],id:'general-batch',category_key:'auditoria_geral'});
+    const template = mockDb.tables.auditoria_documentos_index[0];
+    const relevant = [
+      ['doc-conv-a','convencao',18], ['doc-reg-a','regimento_interno',14],
+      ['ata-batch1','atas_assembleias',27], ['ata-batch2','atas_assembleias',17],
+      ['ata-batch3','atas_assembleias',14], ['ata-batch4','atas_assembleias',6], ['ata-batch5','atas_assembleias',14],
+    ];
+    for (const [id,category,total] of relevant) {
+      let doc = mockDb.tables.auditoria_documentos.find(d=>d.id===id);
+      if (!doc) {
+        doc={id,condo_id:'condo-a',category,drive_file_id:'file-'+id,drive_file_name:id+'.pdf'};
+        mockDb.tables.auditoria_documentos.push(doc);
+      }
+      let status=mockDb.tables.auditoria_documentos_status.find(d=>d.document_id===id);
+      if (!status) {
+        status={document_id:id,condo_id:'condo-a',category:doc.category,drive_file_id:doc.drive_file_id};
+        mockDb.tables.auditoria_documentos_status.push(status);
+      }
+      Object.assign(status,{indexing_status:'indexed',active_version:1,total_pages:total,total_chunks:total});
+      mockDb.tables.auditoria_documentos_index=mockDb.tables.auditoria_documentos_index.filter(d=>d.document_id!==id);
+      for(let page=1;page<=total;page++) mockDb.tables.auditoria_documentos_index.push({
+        ...template,id:id+'-'+page,document_id:id,condo_id:'condo-a',category:doc.category,drive_file_id:doc.drive_file_id,
+        drive_file_name:doc.drive_file_name,page_number:page,chunk_index:0,indexing_version:1,
+        content:'Texto literal verificável '+id+' '+page+'. '+('Texto de exemplo para auditoria. '.repeat(60)),
+      });
+    }
+    let extracted=0;
+    openRouterHandler=async body=>{
+      const isExtraction=body.messages[0].content.includes('Você extrai evidências');
+      if(isExtraction) {
+        const batch=JSON.parse(body.messages[1].content);
+        extracted+=batch.length;
+        assert.equal(body.tools,undefined);
+        return {model:'google/gemini-2.5-flash',choices:[{message:{content:JSON.stringify({pages:batch.map(p=>({page:p.page,quotes:[p.text.split('. ')[0]+'.']}))})}}],usage:{prompt_tokens:100,completion_tokens:20,total_tokens:120}};
+      }
+      assert.equal(body.tools,undefined);
+      return {model:'google/gemini-2.5-flash',choices:[{message:{content:'Conclusão sem evidência (Ata.pdf, Página 3).'}}],usage:{prompt_tokens:100,completion_tokens:20,total_tokens:120}};
+    };
+    const res=await fetch(baseUrl+'/api/condo/chat',{
+      method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer tok-colab-owner'},
+      body:JSON.stringify({agentId:'agent-auditor-1',client_context:{mode:'auditoria',condoId:'condo-a',category:'auditoria_geral'},
+        messages:[{role:'user',content:'Analise a convenção, o regimento interno e as atas e identifique divergências.'}]}),
+    });
+    const data=await res.json();
+    assert.equal(extracted,110);
+    assert.equal(data.ok,false);
+    assert.match(data.text,/não achados confirmados/);
+    assert.match(data.text,/Cobertura textual completa/);
+    assert.match(data.text,/110 trechos literais recuperados/);
+    assert.match(data.text,/Texto literal verificável/);
+    assert.doesNotMatch(data.text,/Conclusão sem evidência/);
+    assert.ok(openRouterCapturedRequests.every(r=>r.model==='google/gemini-2.5-flash'));
+    assert.ok(openRouterCapturedRequests.every(r=>r.provider.zdr===true && r.provider.allow_fallbacks===false));
+  });
+
   test('Cenário H — read_auditoria_documento aplica política de privacidade (max_privacy vs safety_retention), sem plugins externos', async () => {
     const page1 = 'BT /F1 12 Tf 72 720 Td (Convencao Condominio Solar - Clausula 9: Fundo de reserva 10%.) Tj ET';
     const objects = [

@@ -92,7 +92,7 @@ function validPage(record, page) {
 // Read sequentially from the active index; never re-download a PDF for this scan.
 // Round-robin allocation ensures one long document cannot hide every other file.
 // The cap is for input evidence, not proof of full review.
-export async function preloadNormativeEvidence(db, scope, plan, budget = 56000) {
+export async function loadNormativePages(db, scope, plan) {
   if (!db || !isGeneralAudit(scope) || !plan) return [];
   const queues = new Map();
   for (const record of plan.records) {
@@ -119,6 +119,15 @@ export async function preloadNormativeEvidence(db, scope, plan, budget = 56000) 
       }));
     } catch { record.reason = 'Falha de consulta ao índice'; }
   }
+  return [...queues.values()].flat().filter(page => page.texto.trim());
+}
+
+export function selectNormativeEvidence(plan, pages, budget = 56000) {
+  const queues = new Map(plan.records.map(r => [r, []]));
+  for (const page of pages) {
+    const record = plan.byId.get(page.documento_id);
+    if (record) queues.get(record).push(page);
+  }
   const chosen = [];
   let remaining = Math.max(0, Math.floor(budget));
   for (;;) {
@@ -141,6 +150,11 @@ export async function preloadNormativeEvidence(db, scope, plan, budget = 56000) 
   }
   for (const [record,queue] of queues) if (queue.length) record.reason = 'Limite de evidência por consulta';
   return chosen;
+}
+
+export async function preloadNormativeEvidence(db, scope, plan, budget = 56000) {
+  if (!db || !isGeneralAudit(scope) || !plan) return [];
+  return selectNormativeEvidence(plan, await loadNormativePages(db, scope, plan), budget);
 }
 
 // Explicit full page reads may supplement the initial scan; search hits and
@@ -185,6 +199,11 @@ export function renderCoverage(plan) {
   for (const r of plan.records) text.push('| '+label(r.doc)+' | '+ranges(r.supplied)+' | '+(r.total ?? 'Não informado')+' | '+ranges([...r.partial].filter(p=>!r.supplied.has(p)))+' |');
   if (plan.missingCategories.length) text.push('', 'Categorias não vinculadas: '+plan.missingCategories.join(', ')+'.');
   for (const r of plan.records) if (r.reason && (!r.total || r.supplied.size!==r.total)) text.push('- '+label(r.doc)+': '+r.reason+'.');
+  if (plan.batchReport) {
+    const b = plan.batchReport;
+    text.push('', '**Leitura em lotes:** '+b.completed+' de '+b.total+' lotes retornaram extração verificável; '+b.facts+' trechos literais recuperados. '+b.included+' trechos disponibilizados à síntese.');
+    if (b.completed !== b.total || b.included !== b.facts) text.push('**Extração ou síntese parcial:** há lotes ou evidências pendentes. Não conclua a auditoria geral.');
+  }
   text.push('', 'Disponibilizar texto ao modelo não comprova que cada deliberação foi validada. A conclusão exige confrontar a decisão, a regra aplicável e os dados de comprovação. Ausência de achado não equivale a certificação de conformidade.');
   return text.join('\n');
 }
@@ -196,7 +215,7 @@ export function unsafeNormativeConclusion(plan, answer) {
   if (/todos (?:os |as )?(?:documentos|atas|arquivos)[^.\n]{0,100}(?:analisad|revisad|examinad|consultad)[^.\n]{0,40}integralmente/.test(q) ||
       /(?:analise|auditoria) (?:foi |esta )?(?:integralmente )?(?:concluida|completa) sem ressalvas/.test(q)) return true;
   if (/todos (?:os |as )?(?:documentos|atas|arquivos)[^.\n]{0,100}integralmente (?:analisad|revisad|examinad|consultad)/.test(q)) return true;
-  if (hasCompleteCoverage(plan)) return false;
+  if (hasCompleteCoverage(plan) && !plan.batchReport) return false;
   // Qualifiers must be attached to the claim itself, not just a disclaimer
   // elsewhere in a lengthy response.
   return q.split(/\n|[.!?](?=\s|$)/).some(line =>
